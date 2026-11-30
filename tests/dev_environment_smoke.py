@@ -372,12 +372,49 @@ def reject(fixture, args, description, **environment):
 
 
 def check_dispatch(fixture, project, active, image):
+    prepare = ["corepack", "pnpm", "install", "--frozen-lockfile"]
+    e2e = ["corepack", "pnpm", "exec", "playwright", "test"]
+    fixture.config["commands"].update({
+        "test-e2e": [dict(fixture.app_step, argv=prepare), dict(fixture.app_step, argv=e2e)],
+        "test-e2e-selected": [
+            dict(fixture.app_step, argv=prepare),
+            dict(fixture.app_step, argv=[*e2e, "--grep={selector}"]),
+        ],
+    })
+    fixture.configure()
     fixture.clear_calls()
-    status(fixture.invoke("help"), 0, "help")
+    help_result = fixture.invoke("help")
+    status(help_result, 0, "help")
+    require("test-e2e-selected SELECTOR" in help_result.stdout, "help must show the E2E selector")
     equal(fixture.calls(), [], "Docker calls for help")
+    missing = fixture.invoke("test-e2e-selected")
+    status(missing, 2, "missing E2E selection")
+    require("test-e2e-selected expects one nonempty selector" in missing.stdout, missing.stdout)
+    equal(fixture.calls(), [], "Docker calls for missing E2E selection")
     for args in (("bogus",), ("start",), ("check", "extra"), ("update", "extra"),
-                 ("test-selected",), ("test-selected", "one", "two"), ("test-selected", "")):
+                 ("test-selected",), ("test-selected", "one", "two"), ("test-selected", ""),
+                 ("test-e2e", "extra"), ("test-e2e-selected", ""),
+                 ("test-e2e-selected", "one", "two"), ("test-e2e-selected", "--list")):
         reject(fixture, args, repr(args))
+
+    selector = r"checkout-flow\.spec\.ts"
+    title = "checkout flow ready$"
+    for args, argv in ((("test-e2e",), e2e),
+                       (("test-e2e-selected", selector), [*e2e, f"--grep={selector}"]),
+                       (("test-e2e-selected", title), [*e2e, f"--grep={title}"])):
+        fixture.clear_calls()
+        status(fixture.invoke(*args), 0, f"E2E dispatch for {args}")
+        equal(operations(fixture), ["inspect", "run", "run"], "E2E preparation and dispatch")
+        first, second = fixture.calls("run")
+        verify_run(fixture, first, project, "/workspace/module one", prepare, image)
+        verify_run(fixture, second, project, "/workspace/module one", argv, image)
+
+    fixture.clear_calls()
+    failed = fixture.invoke("test-e2e-selected", selector, STUB_NATIVE_EXIT="23")
+    status(failed, 23, "failed E2E preparation")
+    equal(operations(fixture), ["inspect", "run"], "failed preparation stops E2E")
+    run, = fixture.calls("run")
+    verify_run(fixture, run, project, "/workspace/module one", prepare, image)
 
     for selector in ("Class#method", "Class#method; $(touch should-not-exist) *"):
         fixture.clear_calls()
@@ -485,6 +522,13 @@ def check_validation(fixture):
         config["commands"]["test-selected"][0]["argv"] = argv
         write_json(fixture.config_path, config)
         reject(fixture, ("test-selected", "Class#method"), f"invalid selector mapping {argv!r}")
+
+    for argv in (["playwright", "test"], ["playwright-{selector}", "test"],
+                 ["playwright", "{selector}", "{selector}"], ["playwright", "{selector}/suffix"]):
+        config = deepcopy(good)
+        config["commands"]["test-e2e-selected"][-1]["argv"] = argv
+        write_json(fixture.config_path, config)
+        reject(fixture, ("test-e2e-selected", "spec.ts"), f"invalid E2E selector mapping {argv!r}")
 
     fixture.config_path.write_text("{broken JSON")
     reject(fixture, ("check",), "malformed dev.json")

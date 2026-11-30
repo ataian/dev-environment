@@ -4,6 +4,7 @@ Follow [installation](install.md) for discovery, ownership, copies, developer gu
 
 - Host: Linux, Bash, Python 3.9+, Docker Engine, Buildx, Compose v2. Use context `default` on `unix:///var/run/docker.sock` with matching host and daemon bind paths. Unset Docker endpoint, TLS, client-config and builder overrides. Cold builds and refresh require the local `default` Docker-driver builder. The daemon must preserve the caller’s numeric UID:GID on bind mounts.
 - Tool image: provide `/bin/sh` and project-native dependencies. Put Java, Node, and similar toolchains in the image when required. Keep sources, secrets and caches outside the build context. The launcher snapshots only Dockerfile bytes and generates a deny-all ignore rule in a private temporary context.
+- Browser runtime: include only for a selected browser workflow. For Playwright, resolve the exact version from the checkout lockfile at generation time. Install the matching configured browsers and OS libraries at image build time. Set the browser path to a readable image directory used by the native harness. Keep the Dockerfile-only context and use the live checkout in each test run. A missing dependency or failed preparation fails the command. Do not use a host browser or browser cache.
 - Tools service: use exact checkout binds from `dev.json`, the read-only helper bind, and the writable cache bind and `HOME`. Use long binds with `create_host_path: false`. Do not add a Compose build, inherited entrypoint, Docker socket, privileged mode, or published ports. The tool container is not an agent sandbox.
 - Services: `services` lists explicitly requested development services. Approve each transitive dependency through the generated Compose `depends_on` graph. Keep default project-scoped resource names and avoid fixed `container_name`. `start` targets only listed service roots and their approved dependencies. Use image-backed services because `start` disables builds. Ordinary commands start no dependencies.
 
@@ -17,7 +18,12 @@ Follow [installation](install.md) for discovery, ownership, copies, developer gu
 | `cache_dir` | Existing, writable, canonical absolute directory inside the project and separate from `dev/` and checkout mounts. |
 | `services` | List of distinct development service names. An empty list disables `start`. |
 
-Use actual native commands. Express prerequisites as ordered steps. The launcher stops at the first failure and returns its exit status. Define `test-selected` only when the native tool supports selection. Use exactly one `{selector}` token across its steps, either as an entire argument or at the end of a literal argument such as `-Dtest={selector}`. Supply one nonempty selector. The launcher substitutes it once and passes the resulting argument unchanged.
+Use actual native commands. Express prerequisites as ordered steps. The launcher stops at the first failure and returns its exit status. Reuse the native test harness, including its app startup, readiness and cleanup.
+
+- Define `test-selected` only when the native tool supports selection. Keep its native selector mapping.
+- For a selected E2E workflow, define `test-e2e` for the whole suite and `test-e2e-selected SELECTOR` for a test or file where native selection is supported. Use native selector syntax. Check argument forwarding against the configured tool so the selected command cannot silently run the whole suite.
+- Each selected verb takes one nonempty selector and binds exactly one `{selector}` across its steps. Use a whole argument or the suffix of a literal argument such as `-Dtest={selector}`. For `test-e2e-selected`, the binding must be a non-executable argument and the operand cannot be a flag. The launcher substitutes once and passes the resulting argument as one native argv element without a shell. Other verbs take no operands.
+- For a pnpm project whose test script is `playwright test`, one native mapping is `["corepack", "pnpm", "exec", "playwright", "test", "--grep={selector}"]`. Document the selector as a regex against Playwright's full title, which includes the spec filename and test title.
 
 Example for `/fixture/sample-project/dev/`:
 

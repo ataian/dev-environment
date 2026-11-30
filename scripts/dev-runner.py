@@ -18,6 +18,7 @@ SOCKET = "unix:///var/run/docker.sock"
 HELPERS = PurePosixPath("/opt/project-dev")
 CACHE = PurePosixPath("/opt/project-cache")
 SELECTOR = "{selector}"
+SELECTED_COMMANDS = {"test-selected", "test-e2e-selected"}
 BUILTINS = {"help", "start", "update"}
 BASE_COMMANDS = {"build", "check", "test"}
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
@@ -113,14 +114,16 @@ def read_config(install):
                     f"{label}: workdir must be a directory inside {host}")
             require(isinstance(argv, list) and argv and all(valid_string(arg) for arg in argv) and argv[0],
                     f"{label}: argv must be a string array with a nonempty executable")
+            require(verb != "test-e2e-selected" or SELECTOR not in argv[0],
+                    f"{label}: {SELECTOR} is not allowed in the executable")
             for arg in argv:
                 count = arg.count(SELECTOR)
                 require(not count or count == 1 and arg.endswith(SELECTOR),
                         f"{label}: {SELECTOR} must occur once at the end of an argument")
                 selector_count += count
             dispatch[verb].append((str(mount / workdir.relative_to(host)), argv))
-        require(selector_count == (verb == "test-selected"),
-                f"{verb}: expected {int(verb == 'test-selected')} {SELECTOR} token(s)")
+        expected = int(verb in SELECTED_COMMANDS)
+        require(selector_count == expected, f"{verb}: expected {expected} {SELECTOR} token(s)")
     return dispatch, services, mounts
 
 
@@ -247,10 +250,13 @@ def main(install, args):
         verbs.append("start")
     verb, *operands = args or ["help"]
     require(verb in verbs, f"unsupported command: {verb}")
-    require(len(operands) == (verb == "test-selected") and all(operands),
-            f"{verb} expects {'one nonempty selector' if verb == 'test-selected' else 'no arguments'}")
+    selected = verb in SELECTED_COMMANDS
+    require(len(operands) == int(selected) and all(operands),
+            f"{verb} expects {'one nonempty selector' if selected else 'no arguments'}")
+    require(verb != "test-e2e-selected" or not operands[0].startswith("-"),
+            f"{verb} expects a selection, not an option")
     if verb == "help":
-        print("Usage: dev.sh {" + "|".join("test-selected SELECTOR" if item == "test-selected" else item
+        print("Usage: dev.sh {" + "|".join(f"{item} SELECTOR" if item in SELECTED_COMMANDS else item
                                            for item in verbs) + "}")
         return 0
 
