@@ -3,3 +3,4 @@ __pycache__/
 *.iml
 /docs/superpowers/
 .hermes
+HERMES.md
