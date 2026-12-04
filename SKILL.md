@@ -1,7 +1,7 @@
 ---
 name: dev-environment
 description: Install and use containerized project build and test tools.
-version: 0.2.0
+version: 0.3.0
 platforms: [linux]
 ---
 

@@ -2,23 +2,27 @@
 
 Follow [installation](install.md) for discovery, ownership, copies, developer guidance and Hermes grants. The launcher uses its physical directory from any caller cwd.
 
-- Host: Linux, Bash, Python 3.9+, Docker Engine, Buildx, Compose v2. Use context `default` on `unix:///var/run/docker.sock` with matching host and daemon bind paths. Unset Docker endpoint, TLS, client-config and builder overrides. Cold builds and refresh require the local `default` Docker-driver builder. The daemon must preserve the caller’s numeric UID:GID on bind mounts.
+- Host: Linux, Bash, Python 3.9+, Docker Engine, Buildx and Compose v2 with `config --no-env-resolution` and `up --wait`. Bind `dev.sh` to the Maker-supplied engine or an explicitly selected standalone Context and Docker-driver builder. Unset Docker endpoint, TLS, client-config and builder overrides. The launcher checks Context readback against its configured canonical Unix socket, then pins workload and cleanup to that socket and verifies daemon identity and rootless type. No fallback to CLI defaults. Direct `docker` and `docker-compose` commands follow their own routing and existing grants.
+- Ownership: rootless requires the launcher account to own the daemon socket, checkout roots and writable cache. The writable tools step uses container `0:0`, mapped to that account. Rootful uses the caller's numeric UID:GID. Keep existing ownership and ACLs.
 - Tool image: provide `/bin/sh` and project-native dependencies. Put Java, Node, and similar toolchains in the image when required. Keep sources, secrets and caches outside the build context. The launcher snapshots only Dockerfile bytes and generates a deny-all ignore rule in a private temporary context.
 - Browser runtime: include only for a selected browser workflow. For Playwright, resolve the exact version from the checkout lockfile at generation time. Install the matching configured browsers and OS libraries at image build time. Set the browser path to a readable image directory used by the native harness. Keep the Dockerfile-only context and use the live checkout in each test run. A missing dependency or failed preparation fails the command. Do not use a host browser or browser cache.
 - Tools service: use exact checkout binds from `dev.json`, the read-only helper bind, and the writable cache bind and `HOME`. Use long binds with `create_host_path: false`. Do not add a Compose build, inherited entrypoint, Docker socket, privileged mode, or published ports. The tool container is not an agent sandbox.
-- Services: `services` lists explicitly requested development services. Approve each transitive dependency through the generated Compose `depends_on` graph. Keep default project-scoped resource names and avoid fixed `container_name`. `start` targets only listed service roots and their approved dependencies. Use image-backed services because `start` disables builds. Ordinary commands start no dependencies.
+- Services: `services` lists explicitly requested development services. Approve each transitive dependency through the generated Compose `depends_on` graph. Keep default project-scoped resource names and avoid fixed `container_name`. `start` targets only listed service roots and their approved dependencies. Use image-backed services because `start` disables builds. Ordinary commands start dependencies only when explicitly opted in with `test_services`.
 
 ## `dev.json`
 
 | Field | Required value |
 |---|---|
-| `checkouts` | Nonempty map from logical names to `host_path` and `mount`. Host paths must be existing, canonical absolute directories, separate from `dev/` and cache. Single checkout mounts at `/workspace`. Multiple checkouts use separate, nonoverlapping absolute container paths outside the helper and cache mounts. |
-| `commands` | Map from verbs to nonempty ordered step lists. Include `build`, `check`, and `test`. Reserve `help`, `update`, and `start` for the launcher. |
+| `engine` | Object with exactly `context`, `endpoint`, `daemon_id`, `rootless` (boolean) and `builder`. The installer owns this binding. |
+| `checkouts` | Map from logical names to `host_path` and `mount`. Host paths must be existing, canonical absolute directories, separate from `dev/` and cache. Single checkout mounts at `/workspace`. Multiple checkouts use separate, nonoverlapping absolute container paths outside the helper and cache mounts. |
+| `commands` | Map from verbs to nonempty ordered step lists. Configure `build`, `check`, `test` and optional native verbs when available. `help`, `preflight`, `update`, `start`, `test-package-preflight` and `test-package` belong to the launcher. |
 | Step | `checkout` names a declared checkout. `workdir` is relative to that checkout and MUST resolve to an existing directory inside it. `argv` is a string array with a nonempty executable. |
 | `cache_dir` | Existing, writable, canonical absolute directory inside the project and separate from `dev/` and checkout mounts. |
 | `services` | List of distinct development service names. An empty list disables `start`. |
+| `test_services` | Optional object keyed by configured test verbs (`test` or `test-*`). Each value contains exactly `services`, a nonempty list of distinct Compose service names, and `readiness_timeout_seconds`, an integer from 1 to 300. |
+| `package_test` | Optional. See [Package test](#package-test). |
 
-Use actual native commands. Express prerequisites as ordered steps. The launcher stops at the first failure and returns its exit status. Reuse the native test harness, including its app startup, readiness and cleanup.
+A new project may start with `checkouts: {}`, `commands: {}` and `services: []`. Register actual Git roots and add native mappings when workflows become available. Add the normal [checkout guide pointer](install.md#render-check-and-publish) at discovery. Use actual native commands. Express prerequisites as ordered steps. The launcher stops at the first failure and returns its exit status. Reuse the native test harness, including its app startup, readiness and cleanup.
 
 - Define `test-selected` only when the native tool supports selection. Keep its native selector mapping.
 - For a selected E2E workflow, define `test-e2e` for the whole suite and `test-e2e-selected SELECTOR` for a test or file where native selection is supported. Use native selector syntax. Check argument forwarding against the configured tool so the selected command cannot silently run the whole suite.
@@ -29,6 +33,13 @@ Example for `/fixture/sample-project/dev/`:
 
 ```json
 {
+  "engine": {
+    "context": "sample-engine",
+    "endpoint": "unix:///run/user/1000/docker-sample/docker.sock",
+    "daemon_id": "sample-engine-id",
+    "rootless": true,
+    "builder": "sample-engine"
+  },
   "checkouts": {
     "app": {"host_path": "/fixture/sample-project/sources/amber-engine", "mount": "/workspace"}
   },
@@ -96,9 +107,109 @@ Source: `/home/mariko/projects/mtb/de.uke.iam.mtb` at `e599bfac9d1216a8ee93f4bfc
 | `docker/dev/profile.sh` → `profile-prepare.sh`, `profile-inspect.jq`, `profile.mjs`, `profile.properties` | Include profile resources, images, scoped socket/cleanup and host `jq`/`timeout` only when a selected profile workflow requires them and the prerequisites are approved. |
 | `docker/isolated/runtime.sh` → `docker-local.sh`, `inputs.sha256`, isolated Compose/Cypress definitions, jq audits and templates | For selected E2E, adapt helper paths to declared roots and the acquired tools image. Qualify required inputs, runtime dependencies, isolation and cleanup for that project. |
 
-## Synthetic acceptance fixture
+## Native cache
 
-`--contract` uses a recording CLI. Real modes take an existing standalone install under `sample-project/dev/` with the example checkout layout and native selector mapping. Include the checkout pointer and the exact, shell-quoted absolute check invocation in backticks in the sibling guide. The smoke test observes the install.
+Check the native tool's effective writable store before approving a workflow. For a tool that defaults into the checkout, configure its native store under `/opt/project-cache`. For example, set `npm_config_cache=/opt/project-cache/npm` in the tools service and confirm `npm config get cache` and the ordinary command's output. Keep project output paths and persistent development data separate.
 
-- `--docker --install <absolute dev/>` expects a fresh install identity, an existing `test_probe.Probe.test_pass`, and a GNU Make `check` recipe that fails when `.dev-smoke-check-fail` exists at the checkout root (`make check` exits 2). The harness creates and removes its own untracked probe and verifies output ownership, cache reuse, selector dispatch and disposable exit.
-- `--update --install <absolute dev/>` expects a populated active image and existing `dev-smoke-marker` in the cache. For service state evidence, place the synthetic marker at `<project>/.local/service-data`. The harness records real Docker argv and submits an invalid Dockerfile in a private candidate context for the failure case. It checks that the active ID, cache marker, Makefile and tracked fixture inputs remain usable or unchanged as applicable. Successful rebuilds may reproduce the same image ID.
+## Temporary test dependencies
+
+Reuse the native harness when it already owns readiness and cleanup. Otherwise declare every dependency in the test verb's `test_services`, including transitive dependencies. Use preloaded image inputs, explicit synthetic values, the project default network and project-scoped named volumes. Use service DNS from tools. The launcher waits for readiness in a new Compose project, runs the native steps, then removes that project's containers, volumes and network. Keep the ordinary development project separate. Ordinary tools have no Docker socket. Any explicitly approved Docker-aware workflow must use the same validated engine, with no host TCP Docker API or fallback.
+
+The launcher prints the run ID before allocation. On SIGINT or SIGTERM it stops the client and attempts scoped cleanup. When socket and daemon verification fails, it reports `cleanup unverified` and skips teardown. It preserves a failing workload's exit status. If the workload succeeds and cleanup fails or cannot be verified, it reports both outcomes and exits nonzero. After SIGKILL, recover only resources whose Compose project label matches the emitted run ID, using the verified bound engine. There is no automatic hard-kill recovery.
+
+## Package test
+
+A package test exercises the package built or pulled from the selected commit. The project owns the smoke assertions and synthetic data. Use the same installed `dev.sh` for both commands, with zero arguments.
+
+| `package_test` field | Value |
+|---|---|
+| `checkout` | Required. An existing `checkouts` key whose `host_path` is the canonical absolute Git root. Use `git rev-parse --show-toplevel` there and register the printed path if needed. |
+| `revision` | Required. Full ID of the chosen commit from that checkout. From the selected checkout run `git rev-parse --verify HEAD` when HEAD is the candidate and record the output. |
+| `compose` | Required. Candidate-relative Compose file. |
+| `smoke_argv` | Required. Candidate-relative committed executable script with an available shebang interpreter, followed by literal arguments. |
+| `timeout_seconds` | Required. Integer from 1 to 900. Bounds smoke client execution and the Compose readiness wait. |
+| `test_env_file` | Optional. Candidate-relative synthetic settings file with unique `TEST_*` keys, one literal `KEY=value` per line. Use letters, digits and `_./:@+-` in values. |
+
+Preflight checks archive inputs, namespace and rendered Compose without building, starting or executing the smoke script. The run uses the same archived manifest, port bindings and build inputs. Compose uses a fresh project on its default network. Use a candidate-local Dockerfile and build context with no explicit `image` tag for a run-owned build. Image-only services need preloaded inputs. Use only run-scoped named volumes and fixed TCP bindings on IPv4 wildcard or loopback. Keep the manifest self-contained. External resources, include/extends, live env, host mounts and namespace joining fail preflight. Compose in JSON syntax uses Python's standard library. YAML syntax requires PyYAML for prevalidation. Git archive links are unsupported.
+
+The private RootlessKit capability is infrastructure supplied by Maker. The team does not enter daemon, socket, builder or namespace details while adding or running the test. Report a missing engine or namespace prerequisite to the operator. The client runs as the project owner inside the verified namespace with the candidate directory as its working directory. Install the script's local interpreter and required host tools in the approved environment. The example uses `/bin/sh` and `curl`. Application runtimes remain in the candidate images.
+
+### Example
+
+Register the Git root under `checkouts.app` with its real `host_path` and `mount: "/workspace"` when it is the first checkout. Record the ID printed by `git rev-parse --verify HEAD` at that root. Replace the placeholder below with the selected ID. For native workflows also add the matching tools bind to `dev/compose.yaml`.
+
+```json
+{
+  "checkout": "app",
+  "revision": "<chosen full commit ID>",
+  "compose": "compose.yaml",
+  "smoke_argv": ["smoke.sh"],
+  "timeout_seconds": 30,
+  "test_env_file": "test.env"
+}
+```
+
+The example package has matching files at its Git root. Its image runs an HTTP handler on port 8000 and stores its synthetic value in `/data`. Replace the sample handler with the project's own package when adapting the example.
+
+```json
+{
+  "services": {
+    "app": {
+      "build": ".",
+      "ports": ["127.0.0.1:18765:8000"],
+      "volumes": ["data:/data"]
+    }
+  },
+  "volumes": {"data": {}}
+}
+```
+
+The candidate's `Dockerfile` builds the sample application.
+
+```dockerfile
+FROM python:3.12-slim
+COPY app.py /app.py
+CMD ["python3", "/app.py"]
+```
+
+```python
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+value = Path("/data/value")
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = value.read_bytes() if self.path == "/value" and value.is_file() else b""
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        if self.path != "/value":
+            self.send_error(404)
+            return
+        value.write_bytes(self.rfile.read(int(self.headers["Content-Length"])))
+        self.send_response(204)
+        self.end_headers()
+
+HTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+```
+
+Set `TEST_VALUE=sample-value` in committed `test.env`. Commit this executable `smoke.sh`.
+
+```sh
+#!/bin/sh
+set -eu
+url=http://127.0.0.1:18765/value
+attempt=0
+until curl -fsS --noproxy '*' -o /dev/null "http://127.0.0.1:18765/"; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -lt 20 ]
+    sleep 1
+done
+curl -fsS --noproxy '*' -X POST --data "$TEST_VALUE" "$url" >/dev/null
+test "$(curl -fsS --noproxy '*' "$url")" = "$TEST_VALUE"
+```
+
+Run the absolute `test-package-preflight` and `test-package` commands in the installed guide. Expect both to exit 0. The smoke checks the unchanged private route and a write/read through the candidate. Correct wrong field values using the launcher diagnostics and rerun the same commands.

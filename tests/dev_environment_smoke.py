@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -38,6 +39,10 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def sha256_file(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def option(argv, *names, default=None):
     for index, arg in enumerate(argv):
         if arg in names:
@@ -55,28 +60,50 @@ def image_key(state, ref):
 def docker_stub():
     """Record process-boundary arguments and implement only the fixture's CLI."""
     argv = sys.argv[1:]
-    args = argv[2:] if argv[:2] == ["--context", "default"] else argv
+    route = None
+    args = argv
+    if args[:1] == ["--host"]:
+        route = args[1]
+        args = args[2:]
+    elif args[:1] == ["--context"]:
+        route = f"context:{args[1]}"
+        args = args[2:]
     state = Path(os.environ["STUB_STATE"])
 
     def record(kind, **evidence):
-        line = json.dumps(dict(kind=kind, argv=argv, **evidence)) + "\n"
+        line = json.dumps(dict(kind=kind, argv=argv, route=route, **evidence)) + "\n"
         with (state / "calls.jsonl").open("ab", buffering=0) as log:
             log.write(line.encode())
 
     if args[:2] == ["context", "show"]:
         record("context")
-        print("default")
+        print(os.environ.get("STUB_CONTEXT", "default"))
     elif args[:2] == ["context", "inspect"]:
         record("context")
         endpoint = os.environ.get("STUB_ENDPOINT", "unix:///var/run/docker.sock")
+        count_path = state / "context-inspect-count"
+        count = int(count_path.read_text()) + 1 if count_path.exists() else 1
+        count_path.write_text(str(count))
+        if count > 1:
+            endpoint = os.environ.get("STUB_CONTEXT_RETARGET_ENDPOINT", endpoint)
         print(endpoint if option(args, "--format", "-f") else json.dumps([
-            {"Name": "default", "Endpoints": {"docker": {"Host": endpoint}}},
+            {"Name": args[2], "Endpoints": {"docker": {"Host": endpoint}}},
         ]))
     elif args[0] in {"info", "version", "--version"}:
         record("info" if args[0] == "info" else "version")
         if args[0] == "info" and "STUB_FAIL_INFO" in os.environ:
             return 1
-        print("fixture-docker" if args[0] == "info" else "Docker version 27.0.0")
+        if args[0] == "info" and option(args, "--format", "-f"):
+            count_path = state / "info-count"
+            count = int(count_path.read_text()) + 1 if count_path.exists() else 1
+            count_path.write_text(str(count))
+            daemon_id = os.environ.get("STUB_DAEMON_ID", "fixture-daemon-id")
+            if count > int(os.environ.get("STUB_AFTER_INFO_COUNT", "1")):
+                daemon_id = os.environ.get("STUB_AFTER_INFO_DAEMON_ID", daemon_id)
+            print(json.dumps({"ID": daemon_id,
+                              "SecurityOptions": ["name=rootless"]}))
+        else:
+            print("fixture-docker" if args[0] == "info" else "Docker version 27.0.0")
     elif args[:2] == ["buildx", "inspect"]:
         record("buildx")
         name = os.environ.get("STUB_BUILDER_NAME", "default")
@@ -128,9 +155,11 @@ GC Policy rule#1:
         image = key.read_text()
         print(image if option(args, "--format", "-f") else json.dumps([{"Id": image}]))
     elif args[0] == "build" or args[:2] == ["image", "build"]:
-        require(option(args, "--builder") == "default", "build did not pin the verified builder")
+        require(option(args, "--builder") == os.environ.get("STUB_BUILDER_NAME", "default"),
+                "build did not pin the verified builder")
         context = Path(args[-1]).resolve()
-        require(context.is_relative_to(state.parent), f"build context outside fixture: {context}")
+        require(context.parent == Path("/tmp") and context.name.startswith("dev-tools-build-"),
+                f"build context outside the disposable temporary directory: {context}")
         dockerfile = Path(option(args, "--file", "-f", default=context / "Dockerfile"))
         tag = option(args, "--tag", "-t")
         ignore = Path(f"{dockerfile}.dockerignore")
@@ -162,7 +191,7 @@ GC Policy rule#1:
         record("tag", source=source, target=target)
         image_key(state, target).write_text(image_key(state, source).read_text())
     elif args[0] == "compose":
-        require(argv[:2] == ["--context", "default"], "Compose did not pin local context")
+        require(route == os.environ["STUB_ENDPOINT"], "Compose did not pin the bound endpoint")
         if args[1:] in (["version"], ["version", "--short"]):
             record("version")
             print("2.30.0")
@@ -173,6 +202,8 @@ GC Policy rule#1:
         while args[verb_at] in {"-p", "--project-name", "--env-file"}:
             verb_at += 2
         verb = args[verb_at]
+        if verb == "config":
+            record("config", compose_argv=args, parse="before")
         compose = read_json(compose_path)
         tools = compose["services"]["tools"]
         for field in ("image", "user"):
@@ -188,7 +219,7 @@ GC Policy rule#1:
                 # Simulate the mutable active tag changing after a step acquires its image.
                 image_key(state, active).write_text(os.environ["STUB_REPLACEMENT"])
             return int(os.environ.get("STUB_NATIVE_EXIT", "0"))
-        elif verb != "up":
+        elif verb not in {"up", "down"}:
             return 125
     else:
         record("unexpected")
@@ -213,13 +244,26 @@ class Fixture:
         self.cache = self.project / ".local" / "dev-cache"
         self.caller = root / "unrelated caller"
         self.state = root / "docker-state"
+        socket_name = hashlib.sha256(name.encode()).hexdigest()[:4]
+        self.socket_path = root / f"d-{socket_name}.s"
+        self.retarget_socket_path = root / f"r-{socket_name}.s"
         bin_dir = root / "bin"
         for path in (self.helpers, self.app / "module one", self.other / "module two",
                      self.cache, self.caller, self.state, bin_dir, root / "home"):
             path.mkdir(parents=True, exist_ok=True)
+        self.socket = socket.socket(socket.AF_UNIX)
+        self.socket.bind(str(self.socket_path))
+        self.socket.listen(256)
+        self.retarget_socket = socket.socket(socket.AF_UNIX)
+        self.retarget_socket.bind(str(self.retarget_socket_path))
+        self.retarget_socket.listen(256)
+        self.endpoint = f"unix://{self.socket_path}"
+        self.retarget_endpoint = f"unix://{self.retarget_socket_path}"
         self.env = {
             "PATH": str(bin_dir), "HOME": str(root / "home"), "LANG": "C",
-            "TMPDIR": str(root), "STUB_STATE": str(self.state),
+            "TMPDIR": "/tmp", "STUB_STATE": str(self.state), "STUB_CONTEXT": "fixture-team",
+            "STUB_ENDPOINT": self.endpoint, "STUB_DAEMON_ID": "fixture-daemon-id",
+            "STUB_BUILDER_NAME": "fixture-team", "STUB_BUILDER_ENDPOINT": self.endpoint,
         }
         # Deliberately omit host Docker, Java and Node from the launcher PATH.
         for name in ("bash", "sh", "python3", "dirname", "realpath", "readlink",
@@ -258,6 +302,13 @@ class Fixture:
             },
             "cache_dir": str(self.cache),
             "services": [],
+            "engine": {
+                "context": "fixture-team",
+                "endpoint": self.endpoint,
+                "daemon_id": "fixture-daemon-id",
+                "rootless": True,
+                "builder": "fixture-team",
+            },
         }
         self.compose = self.install / "compose.yaml"
         self.config_path = self.install / "dev.json"
@@ -275,7 +326,7 @@ class Fixture:
             "tools": {"image": "${DEV_TOOLS_IMAGE:?Run dev.sh}",
                       "user": "${DEV_TOOLS_USER:?Run dev.sh}",
                       "environment": {"HOME": "/opt/project-cache"}, "entrypoint": [],
-                      "depends_on": ["unrelated"], "volumes": self.volumes},
+                      "volumes": self.volumes},
             "db": {"image": "fixture-db", "depends_on": ["db-init"]},
             "db-init": {"image": "fixture-init"},
             "unrelated": {"image": "fixture-unrelated"},
@@ -301,6 +352,8 @@ class Fixture:
 
     def clear_calls(self):
         (self.state / "calls.jsonl").unlink(missing_ok=True)
+        (self.state / "info-count").unlink(missing_ok=True)
+        (self.state / "context-inspect-count").unlink(missing_ok=True)
 
     def compose_prefix(self, project):
         return ["compose", "--env-file", "/dev/null", "-p", project, "-f", str(self.compose)]
@@ -321,17 +374,23 @@ def status(result, expected, description):
 
 
 def operations(fixture):
-    return [call["kind"] for call in fixture.calls() if call["kind"] not in PROBES | {"config"}]
+    calls = fixture.calls()
+    for call in calls:
+        if call["kind"] != "context":
+            equal(call["route"], fixture.endpoint, f"bound route for {call['kind']}")
+    return [call["kind"] for call in calls if call["kind"] not in PROBES | {"config"}]
 
 
 def verify_run(fixture, call, project, workdir, argv, image):
+    equal(call["route"], fixture.endpoint, "Compose run bound endpoint")
     equal(call["compose_argv"], fixture.compose_prefix(project) + [
         "run", "--rm", "--no-deps", "--pull", "never", "-T", "-w", workdir,
         "tools", "/bin/sh", "/opt/project-dev/run-in-tools.sh", *argv,
     ], "Compose run argv")
     tools = call["tools"]
     equal(tools["image"], image, "immutable image ID passed to Compose")
-    equal(tools["user"], f"{os.getuid()}:{os.getgid()}", "numeric container user")
+    expected_user = "0:0" if fixture.config["engine"]["rootless"] else f"{os.getuid()}:{os.getgid()}"
+    equal(tools["user"], expected_user, "numeric container user")
     equal(tools["volumes"], fixture.volumes, "scoped long binds")
     equal(tools["environment"]["HOME"], "/opt/project-cache", "writable container home")
     for key in ("privileged", "ports", "volumes_from"):
@@ -339,6 +398,7 @@ def verify_run(fixture, call, project, workdir, argv, image):
 
 
 def verify_build(fixture, call, *, refresh):
+    equal(call["route"], fixture.endpoint, "Docker build bound endpoint")
     equal(call["dockerfile"], fixture.dockerfile.read_text(), "installed Dockerfile")
     require(set(call["inputs"]) <= {"Dockerfile", "Dockerfile.dockerignore", ".dockerignore"},
             f"non-build inputs sent to Docker: {call['inputs']!r}")
@@ -347,8 +407,8 @@ def verify_build(fixture, call, *, refresh):
         equal(flag in call["argv"], refresh, f"Docker build flag {flag}")
 
 
-def first_run(fixture):
-    status(fixture.invoke("build"), 0, "first build from unrelated cwd")
+def first_run(fixture, **environment):
+    status(fixture.invoke("build", **environment), 0, "first build from unrelated cwd")
     kinds = operations(fixture)
     require(kinds[:3] == ["inspect", "build", "built"] and kinds[-1:] == ["run"]
             and set(kinds[3:-1]) <= {"inspect"}, f"unexpected cold dispatch: {kinds!r}")
@@ -369,6 +429,137 @@ def reject(fixture, args, description, **environment):
     result = fixture.invoke(*args, **environment)
     require(result.returncode != 0, f"accepted {description}: {result.stdout}")
     equal(operations(fixture), [], f"Docker side effects for {description}")
+
+
+def check_bound_preflight(fixture):
+    fixture.config["engine"] = {
+        "context": "fixture-team",
+        "endpoint": fixture.endpoint,
+        "daemon_id": "fixture-daemon-id",
+        "rootless": True,
+        "builder": "fixture-team",
+    }
+    fixture.configure()
+    fixture.clear_calls()
+    result = fixture.invoke("preflight")
+    status(result, 0, "bound preflight")
+    equal(operations(fixture), [], "bound preflight must not mutate Docker state")
+    context, = fixture.calls("context")
+    equal(context["argv"], ["context", "inspect", "fixture-team", "--format",
+                              "{{.Endpoints.docker.Host}}"], "binding context readback")
+    info, = fixture.calls("info")
+    equal(info["route"], fixture.endpoint, "bound daemon identity route")
+
+    fixture.clear_calls()
+    result = fixture.invoke("preflight", STUB_ENDPOINT=fixture.retarget_endpoint)
+    require(result.returncode != 0, "retargeted Context accepted")
+    equal(operations(fixture), [], "retargeted Context must fail before mutation")
+
+
+def check_test_services(fixture):
+    fixture.config["services"] = ["db"]
+    fixture.config["test_services"] = {
+        "test": {"services": ["db", "db-init"], "readiness_timeout_seconds": 5},
+    }
+    fixture.configure()
+    fixture.clear_calls()
+    status(fixture.invoke("test"), 0, "test dependencies")
+    up, = fixture.calls("up")
+    down, = fixture.calls("down")
+    equal(option(up["compose_argv"], "-p", "--project-name"),
+          option(down["compose_argv"], "-p", "--project-name"), "run-scoped cleanup project")
+    equal(up["tail"][-2:], ["db", "db-init"], "declared test dependencies")
+
+    for native_exit, expected in (("23", 23), ("0", 2)):
+        fixture.clear_calls()
+        result = fixture.invoke("test", STUB_NATIVE_EXIT=native_exit,
+                                STUB_AFTER_INFO_DAEMON_ID="different-daemon",
+                                STUB_AFTER_INFO_COUNT="2")
+        status(result, expected, f"cleanup identity mismatch after workload {native_exit}")
+        require("cleanup unverified" in result.stdout and "run " in result.stdout,
+                f"identity mismatch must report run ID: {result.stdout!r}")
+        equal(fixture.calls("down"), [], "unverified cleanup must not tear down resources")
+
+
+def check_staged_install(fixture):
+    installer = ROOT / "scripts" / "install.py"
+    require(installer.is_file(), "installer absent: scripts/install.py")
+    fixture.config["engine"] = {
+        "context": "fixture-team",
+        "endpoint": fixture.endpoint,
+        "daemon_id": "fixture-daemon-id",
+        "rootless": True,
+        "builder": "fixture-team",
+    }
+    shutil.rmtree(fixture.install)
+    engine_file = fixture.project / "engine.json"
+    write_json(engine_file, fixture.config["engine"])
+    command = [sys.executable, "-B", installer, "--project", fixture.project, "--engine", engine_file]
+    fixture.clear_calls()
+    result = subprocess.run(command, cwd=fixture.caller, env=fixture.env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+    status(result, 0, "starter install")
+    installed = read_json(fixture.install / "dev.json")
+    equal(installed["engine"], fixture.config["engine"], "starter engine binding")
+    equal(installed["checkouts"], {}, "starter checkouts")
+    equal(installed["commands"], {}, "starter commands")
+    equal(installed["services"], [], "starter services")
+    for source, target in (("dev.sh", "dev.sh"), ("dev-runner.py", "helpers/dev-runner.py"),
+                           ("run-in-tools.sh", "helpers/run-in-tools.sh")):
+        equal((fixture.install / target).read_bytes(), (ROOT / "scripts" / source).read_bytes(),
+              f"installed launcher bytes for {target}")
+    require("toolchain.md#package-test" in (fixture.install / "AGENTS.md").read_text(),
+            "installed guide must link its local package-test procedure")
+    fixture.clear_calls()
+    result = fixture.invoke("build")
+    require(result.returncode != 0 and "not configured" in result.stdout,
+            f"starter build must stop before Docker: {result.stdout!r}")
+    equal(fixture.calls(), [], "starter build must not invoke Docker")
+    for verb in ("test-package-preflight", "test-package"):
+        result = fixture.invoke(verb)
+        status(result, 2, f"unconfigured {verb}")
+        require("package test not configured" in result.stdout, result.stdout)
+    equal(fixture.calls(), [], "unconfigured package verbs must not invoke Docker")
+
+    replacement = fixture.config["engine"] | {"context": "fixture-team-2", "endpoint": fixture.retarget_endpoint,
+                                                "builder": "fixture-team-2"}
+    replacement_file = fixture.project / "replacement-engine.json"
+    write_json(replacement_file, replacement)
+    before = fixture.project / "before-update.json"
+    write_json(before, {"engine": fixture.config["engine"], "files": {
+        "dev.json": sha256_file(fixture.install / "dev.json"),
+    }})
+    fixture.clear_calls()
+    result = subprocess.run([sys.executable, "-B", installer, "--project", fixture.project,
+                             "--engine", replacement_file, "--before", before], cwd=fixture.caller,
+                            env=fixture.env | {"STUB_ENDPOINT": fixture.retarget_endpoint}, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+    status(result, 0, "approved binding update")
+    equal(read_json(fixture.install / "dev.json")["engine"], replacement, "updated engine binding")
+    fixture.config["engine"] = replacement
+
+    rendered = fixture.project / "rendered"
+    rendered.mkdir()
+    for name in ("dev.json", "Dockerfile", "Dockerfile.dockerignore", "compose.yaml"):
+        shutil.copy2(fixture.install / name, rendered / name)
+    (rendered / "compose.yaml").write_text("{broken JSON")
+    before = fixture.project / "before.json"
+    write_json(before, {"engine": replacement, "files": {
+        "dev.json": sha256_file(fixture.install / "dev.json"),
+        "compose.yaml": sha256_file(fixture.install / "compose.yaml"),
+    }})
+    prior = {path: path.read_bytes() for path in (fixture.install / "dev.json", fixture.install / "compose.yaml")}
+    fixture.clear_calls()
+    result = subprocess.run([*command, "--rendered", rendered, "--before", before], cwd=fixture.caller,
+                            env=fixture.env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            timeout=15)
+    require(result.returncode != 0, "invalid staged Compose published")
+    require("dev-environment install:" in result.stdout
+            and "changed installer file requires approved digest" not in result.stdout,
+            f"invalid staged Compose did not reach staged preflight: {result.stdout!r}")
+    require("Expecting property name" in result.stdout and fixture.calls("config"),
+            f"invalid staged Compose did not reach recorded Compose parsing: {result.stdout!r}")
+    equal({path: path.read_bytes() for path in prior}, prior, "failed staged install must preserve prior files")
 
 
 def check_dispatch(fixture, project, active, image):
@@ -464,6 +655,7 @@ def check_dispatch(fixture, project, active, image):
     fixture.clear_calls()
     status(fixture.invoke("start"), 0, "configured service start")
     up, = fixture.calls("up")
+    equal(up["route"], fixture.endpoint, "service start bound endpoint")
     equal(up["compose_argv"][:len(fixture.compose_prefix(project))], fixture.compose_prefix(project),
           "service start Compose scope")
     equal([arg for arg in up["tail"] if not arg.startswith("-")], ["db"], "requested services")
@@ -657,12 +849,14 @@ def contract():
         fixture = Fixture(Path(directory).resolve())
         probe = subprocess.run(["docker", "context", "show"], cwd=fixture.caller, env=fixture.env,
                                capture_output=True, text=True, timeout=5)
-        require(probe.returncode == 0 and probe.stdout.strip() == "default" and fixture.calls("context"),
+        require(probe.returncode == 0 and probe.stdout.strip() == "fixture-team" and fixture.calls("context"),
                 f"recording Docker fixture failed: {probe.stderr}")
         fixture.clear_calls()
         require((ROOT / "scripts" / "dev.sh").is_file(),
                 "launcher absent: scripts/dev.sh (recording Docker fixture ready)")
         fixture.install_package()
+        check_bound_preflight(fixture)
+        check_staged_install(Fixture(Path(directory).resolve(), "installer project"))
         reject(fixture, ("build",), "daemon failure", STUB_FAIL_INFO="1")
         fixture.clear_calls()
         failed = fixture.invoke("build", STUB_FAIL_INVENTORY="1")
@@ -680,7 +874,9 @@ def contract():
             equal(len(fixture.calls("buildx")), 1, f"inspect reached for {description}")
             equal(operations(fixture), ["inspect"], f"{description} must prevent builds")
         fixture.clear_calls()
-        project, active, image = first_run(fixture)
+        project, active, image = first_run(
+            fixture, STUB_CONTEXT_RETARGET_ENDPOINT=fixture.retarget_endpoint)
+        equal(len(fixture.calls("context")), 1, "workload must not resolve the Context again")
         for verb in ("build", "update"):
             fixture.clear_calls()
             failed = fixture.invoke(verb, STUB_FAIL_INSPECT="1")
@@ -688,29 +884,33 @@ def contract():
             equal(operations(fixture), ["inspect"], f"{verb}: image inspection error must prevent builds")
         check_container_helper(fixture)
         check_dispatch(fixture, project, active, image)
+        check_test_services(fixture)
         check_validation(fixture)
         check_refresh(fixture, project, active, image)
         check_image_isolation(fixture, project, active)
 
 
-def record_real_docker():
+def record_real_docker(docker=None, log_path=None):
     """Record real argv and optionally supply a deliberately invalid candidate context."""
     args = sys.argv[1:]
-    with open(os.environ["SMOKE_DOCKER_LOG"], "a", encoding="utf-8") as log:
+    with open((log_path or os.environ["SMOKE_DOCKER_LOG"]), "a", encoding="utf-8") as log:
         log.write(json.dumps({"argv": args, "image": os.environ.get("DEV_TOOLS_IMAGE")}) + "\n")
-    command = args[2:] if args[:2] == ["--context", "default"] else args
+    command = args[2:] if args[:1] == ["--host"] else args
     if command[:1] == ["build"] and os.environ.get("SMOKE_BROKEN_CONTEXT"):
         require("candidate-" in option(command, "--tag", default="") and "--no-cache" in command,
                 "failure injection must target a refresh candidate")
         print("Submitting deliberately invalid Dockerfile to the real builder", file=sys.stderr)
         args[-1] = os.environ["SMOKE_BROKEN_CONTEXT"]
-    os.execv(os.environ["SMOKE_REAL_DOCKER"], ["docker", *args])
+    os.execv(docker or os.environ["SMOKE_REAL_DOCKER"], ["docker", *args])
 
 
 def real_smoke(install, *, refresh):
     require(install.is_absolute() and install == install.resolve() and install.name == "dev",
             "--install must be the canonical absolute synthetic dev/ path")
     config = read_json(install / "dev.json")
+    require(config.get("engine", {}).get("rootless") is True,
+            "BLOCKED: synthetic install must be bound to the disposable Maker rootless engine")
+    endpoint = config["engine"]["endpoint"]
     project = install.parent
     checkout = project / "sources" / "amber-engine"
     cache = Path(config["cache_dir"])
@@ -754,6 +954,9 @@ def real_smoke(install, *, refresh):
             result = subprocess.run([str(install / "dev.sh"), *args], cwd=caller, env=env | overrides,
                                     capture_output=True, text=True, timeout=900)
             calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+            require(all(call["argv"][:2] == ["--host", endpoint]
+                        or call["argv"][:3] == ["context", "inspect", config["engine"]["context"]]
+                        for call in calls), "launcher used a Docker target outside the bound endpoint")
             return result, calls
 
         def ordinary(*args):
@@ -769,9 +972,17 @@ def real_smoke(install, *, refresh):
 
         def image_id():
             return subprocess.check_output(
-                [real_docker, "--context", "default", "image", "inspect", "--format", "{{.Id}}", active],
+                [real_docker, "--host", endpoint, "image", "inspect", "--format", "{{.Id}}", active],
                 cwd=caller, env=env, text=True, timeout=15).strip()
 
+        preflight, calls = launch("preflight")
+        if preflight.returncode:
+            require(any(call["argv"][2:3] == ["compose"] for call in calls),
+                    f"BLOCKED: bound engine preflight failed: {preflight.stderr.strip()}")
+            status(preflight, 0, "real Compose preflight")
+        require(not any(call["argv"][2:3] == ["build"] or call["argv"][2:3] == ["compose"]
+                        and {"build", "run", "up", "down"}.intersection(call["argv"]) for call in calls),
+                "real preflight changed engine state")
         print(f"install={install} caller={caller}")
         if refresh:
             files = [checkout / "Makefile", cache / "dev-smoke-marker", install / "Dockerfile"]
@@ -813,6 +1024,8 @@ def real_smoke(install, *, refresh):
             print(f"cold build argv={json.dumps(builds)}")
             status(result, 0, "real first build")
             equal(len(builds), 1, "fresh synthetic install must build once")
+            equal((checkout / "build-output").read_text(), "fixture\n", "normal native build output")
+            require(os.access(checkout / "build-output", os.W_OK), "native build output is not writable by the owner")
             image = image_id()
             equal(ordinary("test"), image, "existing native tests")
             equal(ordinary("test-selected", "test_probe.Probe.test_pass"), image, "existing native selector")
@@ -854,11 +1067,251 @@ class Probe(unittest.TestCase):
                     failure.unlink(missing_ok=True)
             equal(ordinary("check"), image, "native check recovery")
         remaining = subprocess.check_output(
-            [real_docker, "--context", "default", "ps", "-a", "--quiet", "--filter",
+            [real_docker, "--host", endpoint, "ps", "-a", "--quiet", "--filter",
              f"label=com.docker.compose.project={identity}", "--filter", "label=com.docker.compose.oneoff=True"],
             cwd=caller, env=env, text=True, timeout=15)
         require(not remaining.strip(), "disposable tool containers remain")
         print(f"active={active} image={image_id()}")
+
+
+def package_smoke(install):
+    from http.client import HTTPConnection
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import signal
+    from threading import Thread
+
+    require(install.is_absolute() and install == install.resolve() and install.name == "dev",
+            "--install must be the canonical absolute synthetic dev/ path")
+    path = install / "dev.json"
+    compose = install / "compose.yaml"
+    original_config, original_compose = path.read_bytes(), compose.read_bytes()
+    config = json.loads(original_config)
+    require(not config["checkouts"] and not config["commands"] and "package_test" not in config,
+            "package mode starts from the starter install in tests/smoke.md")
+    require(config.get("engine", {}).get("rootless") is True,
+            "BLOCKED: package fixture needs the disposable Maker private rootless engine")
+    engine = config["engine"]
+    require(shutil.which("git"), "BLOCKED: package fixture requires Git")
+    require(shutil.which("curl", path="/usr/local/bin:/usr/bin:/bin"),
+            "BLOCKED: package smoke script requires curl on its explicit PATH")
+    checkout = install.parent / "sources" / "sample-app"
+    require((checkout / ".git").is_dir(), "prepare the committed sample-app fixture in tests/smoke.md")
+    revision = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "--verify", "HEAD"],
+                                       text=True, timeout=10).strip()
+    smoke = checkout / "smoke.sh"
+    original_smoke = smoke.read_bytes()
+    launcher = install / "dev.sh"
+    shipped = {"dev.sh": "dev.sh", "helpers/dev-runner.py": "dev-runner.py",
+               "helpers/run-in-tools.sh": "run-in-tools.sh"}
+    bytes_before = {target: (install / target).read_bytes() for target in shipped}
+    for target, source in shipped.items():
+        equal(bytes_before[target], (ROOT / "scripts" / source).read_bytes(), f"installed bytes for {target}")
+    guide = (install / "AGENTS.md").read_text()
+    require("## Add a package test later" in guide and (install / "toolchain.md").is_file()
+            and "toolchain.md#package-test" in guide, "generated guide has no installed package procedure")
+    for verb in ("test-package-preflight", "test-package"):
+        require(shlex.join([str(launcher), verb]) in guide, f"generated guide lacks absolute {verb} invocation")
+    real_docker = shutil.which("docker")
+    require(real_docker, "BLOCKED: Docker CLI unavailable")
+    docker = [str(Path(real_docker).resolve()), "--host", engine["endpoint"]]
+    port = 18765
+
+    class Preview(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"synthetic host preview\n")
+
+        def log_message(self, format, *args):
+            pass
+
+    def host_preview():
+        conn = HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", "/")
+            result = conn.getresponse()
+            equal((result.status, result.read()), (200, b"synthetic host preview\n"), "physical host preview")
+        finally:
+            conn.close()
+
+    def host_listeners():
+        listeners = set()
+        for name in ("tcp", "tcp6"):
+            for line in Path(f"/proc/net/{name}").read_text().splitlines()[1:]:
+                _, local, _, state, *rest = line.split()
+                if state == "0A" and int(local.rsplit(":", 1)[1], 16) == port:
+                    listeners.add((local, rest[5]))
+        return listeners
+
+    with TemporaryDirectory(prefix="dev-package-smoke-") as directory:
+        caller = Path(directory).resolve()
+        log = caller / "docker.jsonl"
+        wrapper = caller / "docker"
+        wrapper.write_text(f"#!{sys.executable}\nfrom runpy import run_path\n"
+                           f"run_path({str(Path(__file__).resolve())!r})['record_real_docker']"
+                           f"({docker[0]!r}, {str(log)!r})\n")
+        wrapper.chmod(0o755)
+        env = os.environ | {"PATH": str(caller) + os.pathsep + os.environ.get("PATH", "")}
+
+        def calls():
+            recent = [json.loads(line)["argv"] for line in log.read_text().splitlines()] if log.exists() else []
+            require(all(argv[:2] == ["--host", engine["endpoint"]]
+                        or argv[:3] == ["context", "inspect", engine["context"]] for argv in recent),
+                    "recorded real calls used an unexpected engine")
+            return recent
+
+        def invoke(verb):
+            log.unlink(missing_ok=True)
+            result = subprocess.run([launcher, verb], env=env, cwd=caller,
+                                    capture_output=True, text=True, timeout=600)
+            calls()
+            return result
+
+        def engine_query(*args):
+            return subprocess.check_output([*docker, *args], cwd=caller, text=True, timeout=20).strip()
+
+        def run_id(text):
+            project, = set(re.findall(r"dev\.sh: run (dev-(?:package|[a-f0-9]{24}-test)-[a-f0-9]{32})", text))
+            return project
+
+        def resources(project, kind):
+            label = f"label=com.docker.compose.project={project}"
+            return engine_query(*kind, "--filter", label, "--quiet")
+
+        def verify_clean(project):
+            for kind in (("ps", "--all"), ("network", "ls"), ("volume", "ls"), ("image", "ls")):
+                equal(resources(project, kind), "", f"run-owned {kind[0]} resources after teardown")
+
+        def verify_package_routes(project):
+            for verb in ("build", "up"):
+                argv, = [argv for argv in calls() if argv[2:3] == ["compose"] and verb in argv
+                         and option(argv, "-p") == project]
+                manifest = Path(option(argv, "-f"))
+                require(manifest.name == "compose.yaml" and manifest.parent != checkout,
+                        f"package {verb} did not use the archived original manifest")
+                equal(option(argv, "--builder"), engine["builder"] if verb == "build" else None,
+                      f"package {verb} builder")
+
+        status(invoke("preflight"), 0, "bound starter preflight")
+        result = invoke("test-package-preflight")
+        status(result, 2, "starter package preflight")
+        require("package test not configured" in result.stderr and not calls(),
+                "starter package preflight touched Docker before late activation")
+        result = invoke("test-package")
+        status(result, 2, "starter package run")
+        require("package test not configured" in result.stderr and not calls(),
+                "starter package run touched Docker before late activation")
+        config["checkouts"]["app"] = {"host_path": str(checkout), "mount": "/workspace"}
+        spec = {"checkout": "app", "revision": "0" * len(revision), "compose": "compose.yaml",
+                "smoke_argv": ["smoke.sh"], "timeout_seconds": 30, "test_env_file": "test.env"}
+        config["package_test"] = spec
+        preview = None
+        sentinel = "dev-package-sentinel-" + uuid4().hex
+        sentinel_live = False
+        try:
+            write_json(path, config)
+            invalid = invoke("test-package-preflight")
+            status(invalid, 2, "nonexistent candidate")
+            require("package_test.revision" in invalid.stderr and not calls(), "missing revision reached Docker")
+            spec["revision"] = revision
+            write_json(path, config)
+            preflight = invoke("test-package-preflight")
+            if preflight.returncode and "package test infrastructure:" in preflight.stderr:
+                raise OSError(f"BLOCKED: package preflight failed: {preflight.stderr.strip()}")
+            status(preflight, 0, "real package preflight")
+            require(not any(argv[2:3] == ["build"] or argv[2:3] == ["compose"]
+                            and {"build", "up", "run", "down"}.intersection(argv) for argv in calls()),
+                    "package preflight mutated Docker")
+            try:
+                preview = ThreadingHTTPServer(("127.0.0.1", port), Preview)
+            except OSError as error:
+                raise OSError(f"BLOCKED: cannot start synthetic preview on port {port}: {error}") from error
+            thread = Thread(target=preview.serve_forever, daemon=True)
+            thread.start()
+            host_preview()
+            listeners = host_listeners()
+            require(listeners, "synthetic physical host listener not observed")
+            engine_query("volume", "create", "--label", "dev-environment.smoke=sentinel", sentinel)
+            sentinel_live = True
+            baseline = engine_query("volume", "inspect", sentinel)
+            smoke.write_text("#!/bin/sh\nexit 99\n")
+            passed = invoke("test-package")
+            status(passed, 0, "archive smoke despite dirty worktree")
+            project = run_id(passed.stderr)
+            verify_package_routes(project)
+            verify_clean(project)
+            spec["smoke_argv"] = ["smoke.sh", "fail"]
+            write_json(path, config)
+            failed = invoke("test-package")
+            status(failed, 23, "fixed package smoke failure")
+            verify_clean(run_id(failed.stderr))
+            spec["smoke_argv"] = ["smoke.sh", "hold"]
+            write_json(path, config)
+            output = caller / "signal.log"
+            log.unlink(missing_ok=True)
+            with output.open("wb") as stream:
+                child = subprocess.Popen([launcher, "test-package"], cwd=caller, env=env,
+                                         stdout=stream, stderr=subprocess.STDOUT)
+                try:
+                    deadline = time.monotonic() + 240
+                    while "SMOKE_CLIENT_READY" not in output.read_text() and child.poll() is None:
+                        require(time.monotonic() < deadline, "timed out waiting for the archived smoke client")
+                        time.sleep(0.1)
+                    observed = output.read_text()
+                    require("SMOKE_CLIENT_READY" in observed and child.poll() is None, observed)
+                    project = run_id(observed)
+                    container, = resources(project, ("ps",)).splitlines()
+                    bindings = json.loads(engine_query("inspect", "--format", "{{json .HostConfig.PortBindings}}",
+                                                       container))
+                    equal(bindings["8000/tcp"], [{"HostIp": "127.0.0.1", "HostPort": str(port)}],
+                          "declared private binding on the package container")
+                    equal(host_listeners(), listeners, "physical host listeners at the package port")
+                    host_preview()
+                    child.send_signal(signal.SIGTERM)
+                    equal(child.wait(timeout=90), 143, "package SIGTERM exit")
+                finally:
+                    if child.poll() is None:
+                        child.terminate()
+                        child.wait(timeout=90)
+            verify_clean(project)
+            equal(engine_query("volume", "inspect", sentinel), baseline, "unrelated engine sentinel")
+            host_preview()
+            equal(host_listeners(), listeners, "physical host listeners after cleanup")
+
+            # Register the same checkout for one native test with a declared service.
+            config["commands"]["test"] = [{"checkout": "app", "workdir": ".",
+                                           "argv": ["/bin/sh", "-ec",
+                                                    'test "$(wget -qO- http://dependency:8080/)" = synthetic']}]
+            config["test_services"] = {"test": {"services": ["dependency"], "readiness_timeout_seconds": 20}}
+            write_json(path, config)
+            model = json.loads(original_compose)
+            model["services"]["tools"]["volumes"].append(bind(checkout, "/workspace"))
+            model["services"]["dependency"] = {
+                "image": "busybox:1.37",
+                "command": ["/bin/sh", "-ec", "mkdir -p /www; echo synthetic > /www/index.html; exec httpd -f -p 8080 -h /www"],
+                "healthcheck": {"test": ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/"],
+                                "interval": "1s", "timeout": "1s", "retries": 10},
+            }
+            write_json(compose, model)
+            dependencies = invoke("test")
+            status(dependencies, 0, "native test with one disposable dependency")
+            verify_clean(run_id(dependencies.stderr))
+            equal(engine_query("volume", "inspect", sentinel), baseline, "sentinel after native test")
+        finally:
+            path.write_bytes(original_config)
+            compose.write_bytes(original_compose)
+            smoke.write_bytes(original_smoke)
+            try:
+                if sentinel_live:
+                    status(invoke("preflight"), 0, "bound preflight before removing synthetic sentinel")
+                    engine_query("volume", "rm", sentinel)
+            finally:
+                if preview:
+                    preview.shutdown()
+                    preview.server_close()
+                    thread.join(timeout=5)
+        equal({target: (install / target).read_bytes() for target in shipped}, bytes_before,
+              "installed launcher bytes after late activation")
 
 
 def main():
@@ -867,19 +1320,24 @@ def main():
     modes.add_argument("--contract", action="store_true", help="use only the Docker recording fixture")
     modes.add_argument("--docker", action="store_true", help="run the native workflow on a real synthetic install")
     modes.add_argument("--update", action="store_true", help="run real successful and failing candidate builds")
+    modes.add_argument("--package", action="store_true", help="run the private archived package fixture")
     parser.add_argument("--install", type=Path, help="canonical absolute path to the synthetic dev/ install")
     args = parser.parse_args()
     if args.contract == (args.install is not None):
-        parser.error("--install is required for --docker or --update and forbidden with --contract")
+        parser.error("--install is required for real modes and forbidden with --contract")
     try:
         if args.contract:
             contract()
+        elif args.package:
+            package_smoke(args.install)
         else:
             real_smoke(args.install, refresh=args.update)
     except (AssertionError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-        print(f"FAIL: {error}", file=sys.stderr)
+        message = str(error)
+        print(message if message.startswith("BLOCKED:") else f"FAIL: {message}", file=sys.stderr)
         return 1
-    print(f"PASS: dev-environment {'contract' if args.contract else 'real update' if args.update else 'real Docker'}")
+    name = 'contract' if args.contract else 'real package' if args.package else 'real update' if args.update else 'real Docker'
+    print(f"PASS: dev-environment {name}")
     return 0
 
 

@@ -9,37 +9,13 @@
 
 ## Render, check and publish
 
-1. Stage candidates away from their destinations. Render `dev.json`, `Dockerfile`, `Dockerfile.dockerignore` and `compose.yaml` from observed requirements. Prepare byte- and mode-preserving copies of `scripts/dev.sh` for `dev/dev.sh` and `scripts/{dev-runner.py,run-in-tools.sh}` for `dev/helpers/`. Distribute only the skill, its references and shipped scripts. Keep package tests and planning files outside the install.
-   - On explicit installer upgrade, use the approved current `dev.json` bytes or their verified digest as the merge base. Add only missing command definitions. Retain equal definitions, all other existing commands, unknown keys and cache contents. A conflicting definition blocks publication. Recheck the approved merge base before writing. Apply the trusted-prior-bytes rule below to changed owned helpers and other replaced installer files. `dev.sh update` refreshes the tools image only.
-2. Prepare a short `dev/AGENTS.md`. Record each selected checkout and native working directory, prerequisites, exclusions and exact supported invocations. Render the canonical absolute launcher path, verb and any concrete selector as single POSIX-shell command lines (for example with Python `shlex.join`), usable from the nested checkout. Stop if a command cannot be rendered safely on one line. Use Markdown backtick delimiters that preserve the exact commands. List `help`, `build`, `check`, `test`, `update` and only configured optional verbs. Label pending probes and unsupported workflows.
-3. Preflight every destination, including parent directories, the cache and each checkout-root `AGENTS.md` using the pointer rule below. Refuse symlinks, unexpected file types, foreign files at target paths and unreviewed changes to prior installer files. An identical verified file is a no-op. Replace a changed installer file only when a trusted prior copy or digest proves the current bytes and the operator approves the replacement. For an explicit `dev.json` upgrade, use the approved merge base above. Preserve unrelated files and cache contents. If a destination conflicts or a required prerequisite fails, stop before publication and report it. Recheck destination identity before writing. Publish the checked install files and create the project-local writable cache outside source and install mounts if absent. Use `cmp` on all three installed scripts and verify `help`. Before the first runtime probe, validate Compose with the approved local context and Docker/Compose overrides unset:
+1. Select the engine explicitly. For a Maker handoff, the authorized installer receives only the five-field JSON object from the verified team binding. Use `python3 -B <skill>/scripts/install.py --project <absolute-project-root> --engine <binding.json>`. Never read a profile. For standalone use, pass `--context <name> --builder <name>` in place of `--engine`. The installer records the canonical socket, daemon ID and type after live readback and verifies the builder. Keep CLI defaults and existing grants.
+2. With no checkout or native workflow, install the starter. It includes a shell-only tools image definition, helper and cache mounts, `checkouts: {}`, `commands: {}` and `services: []`. For an approved project render, use `--rendered <absolute-staging-directory>`. Supply `dev.json` and the selected project-specific `Dockerfile`, `Dockerfile.dockerignore`, `compose.yaml`, guide text and adapted `helpers/` as applicable. Preserve lockfile-based browser provisioning. Use [the toolchain contract](toolchain.md) for native cache settings and optional `test_services`. Keep package configuration absent until the project adds its own package check.
+3. For an explicit upgrade, read and approve the existing `dev.json` and other owned files before applying. Pass `--before <approved-readback.json>` with `engine` (existing five-field object or `null` if unbound) and `files` (map of changed install-relative paths to approved SHA-256 digests, including `dev.json` when changed). If replacing an approved checkout pointer, include its absolute `AGENTS.md` path and verified prior file digest in `pointers`. The installer merges only absent command mappings and stages the selected binding. Equal mappings and all other project fields survive. Conflicting commands stop publication. A changed existing binding requires explicit Maker JSON and a matching approved before-state. Standalone selection stops on a conflicting binding. Keep local adaptations by omitting them from the replacement render. `dev.sh update` refreshes the tools image only.
+4. Stage all replaced files and verify destination identity. Refuse symlinks, unexpected file types and changes to existing owned bytes without their approved digest. The installer copies `scripts/dev.sh` to `dev/dev.sh`, `scripts/{dev-runner.py,run-in-tools.sh}` to `dev/helpers/` and `references/toolchain.md` to `dev/toolchain.md`. Its shipped `dev.sh preflight` uses the final Compose project identity, approved model and bound engine. It does read-only Compose config and model validation, using a config-only image tag. Publish only after preflight passes. Read back the installed launcher bytes and binding, then verify `help`. Keep maintainer fixtures outside project installs. If authorized only to render, stop before preflight and publication and report pending verification.
+5. The generated `dev/AGENTS.md` lists all built-ins and their configuration requirements. Include selected checkout keys, paths, native working directories, prerequisites, exclusions and exact supported invocations in the approved guide text. Render the canonical absolute launcher path, verb and any concrete selector as one POSIX-shell command line usable from the nested checkout. Use Markdown backticks that preserve the exact command. Label unsupported workflows and pending probes. The generated **Add a package test later** section tells the project how to pick its own commit and links to the installed example. It includes the absolute package preflight and run commands.
 
-   ```bash
-   python3 - "$install" <<'PY'
-   import os
-   import sys
-
-   docker_overrides = {
-       "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH",
-       "DOCKER_TLS", "DOCKER_TLS_VERIFY", "BUILDX_BUILDER", "BUILDKIT_HOST",
-   }
-   env = {
-       key: value for key, value in os.environ.items()
-       if key not in docker_overrides and not key.startswith("COMPOSE_")
-   }
-   env["DEV_TOOLS_IMAGE"] = "dev-tools:config-only"
-   env["DEV_TOOLS_USER"] = f"{os.getuid()}:{os.getgid()}"
-   install = sys.argv[1]
-   argv = [
-       "docker", "--context", "default", "compose", "--env-file", "/dev/null",
-       "-f", f"{install}/compose.yaml", "config", "--quiet",
-   ]
-   os.execvpe(argv[0], argv, env)
-   PY
-   ```
-
-   Set `install` to the canonical `dev/` path. If current authorization covers rendering only, report Compose validation and runtime probes as pending.
-4. In each selected checkout's root `AGENTS.md`, use one installer-owned block. Compute the Markdown link from that checkout root to the actual `dev/AGENTS.md` and verify it resolves there. For `sample-project/sources/amber-engine/`:
+6. In each selected checkout's root `AGENTS.md`, use one installer-owned block. Compute the Markdown link from that checkout root to the actual `dev/AGENTS.md` and verify it resolves there. For `sample-project/sources/amber-engine/`:
 
    ```markdown
    <!-- dev-environment: begin -->
@@ -48,7 +24,7 @@
    ```
 
    Add the block if absent. Leave identical text untouched on reinstall. If the link changes, replace only a single block whose bytes match the previous verified installer block. Stop on malformed or duplicate markers, an unrecognized edit within the block, or a competing pointer. Preserve all bytes outside the block, including unrelated instructions. Recheck the original file before replacing it and verify exactly one resolving pointer after writing.
-5. If Hermes integration was requested, complete the launcher grant and list readback below before workflow verification. Otherwise use the already authorized operator context. From the actual nested checkout, run the exact documented check command and one existing representative test per selected test workflow through the launcher. Use the selected verb where supported. For browser tests observe app readiness, browser startup, the requested tests and disposable runtime shutdown. In `dev/AGENTS.md` record command, selected test and result (including exit status). If a probe is unavailable, cannot isolate a representative test, or fails, record the concrete blocker and pending or failed status. Keep new tests and full-suite qualification outside routine installation.
+7. If Hermes integration was requested, complete the launcher grant and list readback below before workflow verification. Otherwise use the already authorized operator context. From the actual nested checkout, run the exact documented check command and one existing representative test per selected test workflow through the launcher. Use the selected verb where supported. For browser tests observe app readiness, browser startup, the requested tests and disposable runtime shutdown. In `dev/AGENTS.md` record command, selected test and result (including exit status). If a probe is unavailable, cannot isolate a representative test, or fails, record the concrete blocker and pending or failed status. Keep new tests and full-suite qualification outside routine installation.
 
 ## Hermes grants
 
