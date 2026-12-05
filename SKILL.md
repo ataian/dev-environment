@@ -1,7 +1,7 @@
 ---
 name: dev-environment
 description: Set up a containerized build, check and test environment for a project.
-version: 0.4.2
+version: 0.4.3
 platforms: [linux]
 ---
 

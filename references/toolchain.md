@@ -119,7 +119,7 @@ and `docker compose config` parsing is the only check the installer keeps.
 
 - Compose identity: `dev-<first 24 hex digits of SHA-256(canonical install path)>`. Active tag: `<identity>-tools:<SHA-256(Dockerfile bytes)>`.
 - Ordinary commands inspect the active image and build when Docker reports the image is absent. The launcher acquires one immutable image ID for all steps and uses disposable `run --rm --no-deps --pull never` containers.
-- `update` serializes with cold builds for the same install. It builds a unique candidate with `--pull --no-cache` and promotes the inspected candidate ID only after success. Failed builds leave the prior tag and project state untouched. Candidate tags from successful builds remain local along with earlier images.
+- `update` serializes with cold builds for the same install. It builds a unique candidate with `--pull --no-cache` and promotes the inspected candidate ID only after success. Failed builds leave the prior tag and project state untouched. After promotion, cleanup attempts to remove the candidate tag, then the previous image by ID if present and different, with removal failures ignored.
 
 ## Native cache
 

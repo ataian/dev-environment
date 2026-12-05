@@ -190,9 +190,15 @@ def acquire_image(install, project, refresh):
         active = f"{project}-tools:{hashlib.sha256(dockerfile).hexdigest()}"
         image = inspect_image(active, missing_ok=True)
         if refresh:
+            previous = image
             candidate = f"{project}-tools:candidate-{uuid4().hex}"
             image = build_image(dockerfile, candidate, True, lock)
             subprocess.run(["docker", "image", "tag", image, active], check=True, pass_fds=(lock,))
+            subprocess.run(["docker", "image", "rm", "--no-prune", candidate],
+                           stdout=subprocess.DEVNULL, pass_fds=(lock,))
+            if previous is not None and previous != image:
+                subprocess.run(["docker", "image", "rm", "--no-prune", previous],
+                               stdout=subprocess.DEVNULL, pass_fds=(lock,))
         elif image is None:
             image = build_image(dockerfile, active, False, lock)
         return image
