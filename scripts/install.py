@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Stage and publish an explicitly bound dev-environment install."""
+"""Stage and publish a dev-environment install."""
 
 import argparse
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -48,48 +47,6 @@ def record(path):
     return path.read_bytes(), stat.S_IMODE(stat_info.st_mode), stat_info.st_dev, stat_info.st_ino
 
 
-def fingerprint(state):
-    return hashlib.sha256(state[0]).hexdigest() if state else None
-
-
-def read_engine(args):
-    RUNNER["check_overrides"]()
-    if args.engine:
-        return read_input(args.engine)
-    require(args.context and args.builder, "standalone install requires both --context and --builder")
-    endpoint = RUNNER["context_endpoint"](args.context)
-    daemon_id, rootless = RUNNER["daemon_info"](["docker", "--host", endpoint])
-    binding = dict(context=args.context, endpoint=endpoint, daemon_id=daemon_id,
-                   rootless=rootless, builder=args.builder)
-    engine = RUNNER["Engine"](binding, resolved=endpoint)
-    with TemporaryDirectory(prefix="dev-install-builder-") as builder:
-        engine.builder_env(Path(builder), os.environ)
-    return binding
-
-
-def read_input(path):
-    source = record(Path(os.path.abspath(path)))
-    require(source is not None, f"missing input: {path}")
-    return json.loads(source[0])
-
-
-def merge_config(requested, current, binding, before, maker):
-    if current is None:
-        return requested | {"engine": binding}
-    existing = json.loads(current[0])
-    prior = existing.get("engine")
-    if "engine" in existing and prior != binding:
-        require(maker and before and "engine" in before and before["engine"] == prior,
-                "existing engine differs from the selected engine or the approved Maker before-state")
-    if before and "engine" in before:
-        require(before["engine"] == prior, "existing engine differs from the approved before-state")
-    commands = existing["commands"].copy()
-    for name, steps in requested.get("commands", {}).items():
-        require(name not in commands or commands[name] == steps, f"conflicting commands.{name}")
-        commands[name] = steps
-    return existing | {"commands": commands, "engine": binding}
-
-
 def starter_compose(install, config):
     def bind(source, target, read_only=False):
         return dict(type="bind", source=str(source).replace("$", "$$"), target=target.replace("$", "$$"),
@@ -120,23 +77,25 @@ def code_span(value):
 
 
 def guide(install, config, prior):
+    def invocation(verb, steps):
+        command = launcher_line(install, verb)
+        if any(RUNNER["SELECTOR"] in arg for step in steps for arg in step["argv"]):
+            return f"- Use the documented native selector with {command}."
+        return "- " + command
+
     text = prior.decode() if prior else "# Development environment\n"
     lines = [GUIDE_BEGIN, "", "## Launcher commands", ""]
     lines.extend(["- " + launcher_line(install, "help"),
                   "- " + launcher_line(install, "preflight"),
                   "- " + launcher_line(install, "update")])
-    for verb in ("build", "check", "test", "start"):
-        lines.append("- " + launcher_line(install, verb) +
-                     ("" if (config["services"] if verb == "start" else verb in config["commands"])
+    for verb in ("build", "check", "test", "start", "stop"):
+        lines.append(invocation(verb, config["commands"].get(verb, [])) +
+                     ("" if (config["services"] if verb in {"start", "stop"} else verb in config["commands"])
                       else " (requires project configuration)"))
-    for verb in config["commands"]:
-        if verb in {"build", "check", "test"}:
-            continue
-        if verb in RUNNER["SELECTED_COMMANDS"]:
-            lines.append(f"- Use the documented native selector with {launcher_line(install, verb)}.")
-        else:
-            lines.append("- " + launcher_line(install, verb))
-    lines.extend(["", "## Add a package test later", ""])
+    for verb, steps in config["commands"].items():
+        if verb not in {"build", "check", "test"}:
+            lines.append(invocation(verb, steps))
+    lines.extend(["", "## Checkouts", ""])
     if config["checkouts"]:
         for name, item in config["checkouts"].items():
             lines.append(f"- Checkout {code_span(name)} at {code_span(item['host_path'])}.")
@@ -144,11 +103,7 @@ def guide(install, config, prior):
         lines.append("Register the first Git root under a chosen `checkouts` key. "
                      "Use its canonical absolute `host_path` and mount it at `/workspace`. "
                      "Add the matching source bind to `compose.yaml` before using native commands.")
-    lines.extend(["", "Follow [the package test example](toolchain.md#package-test). "
-                  "Record your chosen commit ID in `dev.json` using `git rev-parse --verify HEAD` "
-                  "from the correct checkout. Use the resulting ID for your candidate.",
-                  "", "- " + launcher_line(install, "test-package-preflight"),
-                  "- " + launcher_line(install, "test-package"), "", GUIDE_END])
+    lines.extend(["", GUIDE_END])
     block = "\n".join(lines)
     if GUIDE_BEGIN in text or GUIDE_END in text:
         require(text.count(GUIDE_BEGIN) == text.count(GUIDE_END) == 1
@@ -158,7 +113,7 @@ def guide(install, config, prior):
     return text + ending + block + "\n"
 
 
-def pointer(install, checkout, current, before):
+def pointer(install, checkout, current):
     link = quote(os.path.relpath(install / "AGENTS.md", checkout))
     begin, end = b"<!-- dev-environment: begin -->", b"<!-- dev-environment: end -->"
     prefix = begin + b"\nFor containerized builds, checks and tests, read [the dev guide]("
@@ -174,9 +129,8 @@ def pointer(install, checkout, current, before):
         if block == previous:
             return existing
         require(previous.startswith(prefix) and previous.endswith(suffix)
-                and b"\n" not in previous[len(prefix):-len(suffix)]
-                and before.get(str(checkout / "AGENTS.md")) == fingerprint(current),
-                f"changed development guide pointer requires its approved prior digest: {checkout / 'AGENTS.md'}")
+                and b"\n" not in previous[len(prefix):-len(suffix)],
+                f"unrecognized development guide pointer at {checkout / 'AGENTS.md'}")
         return existing[:start] + block + existing[stop:]
     require(b"dev/AGENTS.md" not in existing, f"competing development guide pointer at {checkout / 'AGENTS.md'}")
     return existing + (b"\n" if existing and not existing.endswith(b"\n") else b"") + block + b"\n"
@@ -222,17 +176,30 @@ def publish(changes):
 def install_project(args, project):
     install = canonical(project / "dev", allow_missing=True)
     canonical(install / "helpers", allow_missing=True)
-    before = read_input(args.before) if args.before else {}
-    require(isinstance(before, dict) and set(before) <= {"engine", "files", "pointers"}
-            and all(isinstance(before.get(key, {}), dict) for key in ("files", "pointers")),
-            "--before requires an approved engine and file digest map")
     rendered = canonical(args.rendered) if args.rendered else None
     current = record(install / "dev.json")
     require(current is not None or not install.exists(), f"existing {install} has no dev.json; inspect before upgrading")
     starter = dict(cache_dir=str(project / ".local/dev-cache"), checkouts={}, commands={}, services=[])
-    requested = json.loads(record(rendered / "dev.json")[0]) if rendered else starter
-    binding = read_engine(args)
-    config = merge_config(requested, current, binding, before, bool(args.engine))
+    rendered_config = record(rendered / "dev.json") if rendered else None
+    require(not rendered or rendered_config is not None, f"missing rendered dev.json: {rendered}")
+    requested = json.loads(rendered_config[0]) if rendered_config else starter
+    require(isinstance(requested, dict), "rendered dev.json must be an object")
+    config = json.loads(current[0]) if current else requested
+    require(isinstance(config, dict), "dev.json must be an object")
+    commands = config.get("commands")
+    require(isinstance(commands, dict), "commands must be an object")
+    for key in ("engine", "package_test", "test_services"):
+        config.pop(key, None)
+    if current:
+        if rendered:
+            rendered_commands = requested.get("commands", {})
+            require(isinstance(rendered_commands, dict), "rendered commands must be an object")
+            for verb, steps in rendered_commands.items():
+                if verb in commands and commands[verb] != steps:
+                    print(f"dev-environment install: conflicting commands.{verb}; keeping installed mapping",
+                          file=sys.stderr)
+                else:
+                    commands[verb] = steps
     cache = canonical(Path(config["cache_dir"]), allow_missing=True)
     require(cache.is_relative_to(project) and cache != project and not cache.is_relative_to(install)
             and not install.is_relative_to(cache), "cache_dir must be project-local and outside dev/")
@@ -248,9 +215,7 @@ def install_project(args, project):
             target = install / relative
             require(target.parent.resolve() == target.parent, f"symlink in destination: {target}")
             initial = record(target)
-            if initial and initial[:2] != (payload, mode):
-                require(before.get("files", {}).get(relative) == fingerprint(initial),
-                        f"changed installer file requires approved digest: {target}")
+            if initial:
                 mode = initial[1]
             staged = stage / relative
             staged.parent.mkdir(parents=True, exist_ok=True)
@@ -296,7 +261,7 @@ def install_project(args, project):
                 continue
             target = checkout / "AGENTS.md"
             initial = record(target)
-            payload = pointer(install, checkout, initial, before.get("pointers", {}))
+            payload = pointer(install, checkout, initial)
             pointers[target] = payload
             if not initial or payload != initial[0]:
                 staged = stage / f".pointer-{len(changes)}"
@@ -323,8 +288,6 @@ def install_project(args, project):
         for relative in SCRIPTS:
             require((install / relative).read_bytes() == (stage / relative).read_bytes(),
                     f"installed launcher readback differs: {relative}")
-        require(json.loads((install / "dev.json").read_text())["engine"] == binding,
-                "installed dev.json engine readback differs")
         for target, payload in pointers.items():
             require(target.read_bytes() == payload and (install / "AGENTS.md").is_file(),
                     f"installed checkout guide pointer readback differs: {target}")
@@ -334,14 +297,8 @@ def install_project(args, project):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True, type=Path)
-    choice = parser.add_mutually_exclusive_group(required=True)
-    choice.add_argument("--engine", type=Path, help="explicit five-field Maker engine JSON")
-    choice.add_argument("--context", help="explicit standalone Docker Context")
-    parser.add_argument("--builder", help="explicit standalone Buildx builder")
     parser.add_argument("--rendered", type=Path, help="canonical directory containing project render files")
-    parser.add_argument("--before", type=Path, help="approved engine and file-digest readback for upgrade")
     args = parser.parse_args()
-    require(not (args.engine and args.builder), "use --builder only with --context")
     project = canonical(args.project)
     lock = os.open(project, os.O_RDONLY | os.O_DIRECTORY)
     try:
