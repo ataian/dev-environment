@@ -150,7 +150,7 @@ def validate_compose(compose, env, mounts):
     expected = {str(target): (str(source), read_only) for target, (source, read_only) in mounts.items()}
     for volume in volumes:
         target = volume.get("target")
-        require(volume.get("type") == "bind" and volume.get("bind", {}).get("create_host_path", False) is False
+        require(volume.get("type") == "bind" and volume.get("bind", {}).get("create_host_path") is False
                 and expected.pop(target, None) == (volume.get("source"), volume.get("read_only", False)),
                 f"Compose tools bind differs from dev.json or enables host-path creation: {target}")
 
