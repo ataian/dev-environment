@@ -1417,8 +1417,9 @@ def package_smoke(install):
                 manifest = Path(option(argv, "-f"))
                 require(manifest.name == "compose.yaml" and manifest.parent != checkout,
                         f"package {verb} did not use the archived original manifest")
-                equal(option(argv, "--builder"), engine["builder"] if verb == "build" else None,
-                      f"package {verb} builder")
+                equal(option(argv, "--builder"), None, f"package {verb} builder")
+                if verb == "build":
+                    require("--context" in argv, "package build must select the bound context")
                 equal(argv[:2], ["--context", engine["context"]] if verb == "build"
                       else ["--host", engine["endpoint"]], f"package {verb} engine prefix")
 

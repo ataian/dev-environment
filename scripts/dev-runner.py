@@ -390,7 +390,8 @@ def validate_isolated(model, project, names, *, package, root=None):
     if not package:
         tools = model["services"]["tools"]
         allowed = {"image", "user", "entrypoint", "environment", "volumes", "networks"}
-        require(set(tools) <= allowed and set(tools.get("networks", {})) <= {"default"}
+        require({key for key, value in tools.items() if value is not None} <= allowed
+                and set(tools.get("networks", {})) <= {"default"}
                 and not any(tools.get("networks", {}).values()),
                 "isolated tools must use the run default network and approved binds")
 
@@ -729,6 +730,8 @@ def package_workflow(config, checkouts, verb):
         names = list(model["services"])
         require(names, "candidate Compose must define at least one service")
         validate_isolated(model, run_id, names, package=True, root=root)
+        # Compose on --context selects the context's own builder; buildx rejects --builder here
+        # ("use `docker --context=<name> buildx` to switch"), and check_builder verified it.
         build_argv = compose_command(engine, run_id, manifest, env_file or "/dev/null",
                                      binding=engine.context_command) if any(
             service.get("build") for service in model["services"].values()) else None
@@ -743,8 +746,14 @@ def package_workflow(config, checkouts, verb):
 
         # Teardown uses the admitted resource names, independent of changes by the candidate client.
         cleanup = temp / "cleanup.json"
-        image_models = {name: {"build": "."} if service.get("build") else {"image": service["image"]}
-                        for name, service in model["services"].items()}
+        image_models = {}
+        for name, service in model["services"].items():
+            entry = {"build": "."} if service.get("build") else {"image": service["image"]}
+            for key in ("networks", "volumes"):
+                if service.get(key):
+                    # Compose down removes only the networks and volumes its services use.
+                    entry[key] = service[key]
+            image_models[name] = entry
         cleanup_model = {"services": image_models, "networks": model.get("networks", {}),
                          "volumes": model.get("volumes", {})}
         cleanup_bytes = json.dumps(cleanup_model)
@@ -756,7 +765,7 @@ def package_workflow(config, checkouts, verb):
 
         def workload():
             if build_argv is not None:
-                status = run_process(build_argv + ["build", "--builder", engine.builder], env=build_env)
+                status = run_process(build_argv + ["build"], env=build_env)
                 if status:
                     return status
                 for name, service in model["services"].items():

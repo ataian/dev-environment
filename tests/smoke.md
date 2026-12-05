@@ -119,6 +119,7 @@ cat > "$APP/compose.yaml" <<'JSON'
     },
     "db": {
       "image": "postgres:16-alpine",
+      "environment": {"POSTGRES_HOST_AUTH_METHOD": "trust"},
       "networks": {"db": null},
       "healthcheck": {"test": ["CMD-SHELL", "pg_isready -U postgres"],
                       "interval": "1s", "timeout": "1s", "retries": 20},
@@ -186,9 +187,6 @@ case "${1-}" in
 esac
 SH
 chmod +x "$APP/smoke.sh"
-git -C "$APP" init -q
-git -C "$APP" add -- app.py compose.yaml smoke.sh test.env deploy/prototype
-git -C "$APP" -c user.name='Smoke Fixture' -c user.email='smoke@example.invalid' commit -qm fixture
 ENDPOINT=$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["endpoint"])' "$BINDING")
 docker --host "$ENDPOINT" pull busybox:1.37
 docker --host "$ENDPOINT" pull postgres:16-alpine
@@ -203,6 +201,9 @@ model = json.loads(path.read_text())
 model["services"]["db"]["image"] = image
 path.write_text(json.dumps(model, indent=2) + "\n")
 PY
+git -C "$APP" init -q
+git -C "$APP" add -- app.py compose.yaml smoke.sh test.env deploy/prototype
+git -C "$APP" -c user.name='Smoke Fixture' -c user.email='smoke@example.invalid' commit -qm fixture
 DEV="$PACKAGE/dev"
 python3 -B tests/dev_environment_smoke.py --package --install "$DEV"
 ```
