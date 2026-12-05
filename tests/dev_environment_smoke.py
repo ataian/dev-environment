@@ -18,13 +18,16 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run(*argv, cwd, expected=0):
+def run(*argv, cwd, expected=0, capture_stdout=False):
     command = [str(arg) for arg in argv]
     print(f"$ {shlex.join(command)}", flush=True)
-    status = subprocess.run(command, cwd=cwd).returncode
+    result = subprocess.run(command, cwd=cwd, text=True,
+                            stdout=subprocess.PIPE if capture_stdout else None)
+    status = result.returncode
     print(f"exit {status}", flush=True)
     if status != expected:
         raise RuntimeError(f"{shlex.join(command)}: expected exit {expected}, got {status}")
+    return result.stdout
 
 
 def render(project, checkout, staging):
@@ -60,6 +63,8 @@ def render(project, checkout, staging):
                 ("build", ["make", "build"]),
                 ("check", ["make", "check"]),
                 ("test", ["python3", "-m", "unittest"]),
+                ("test-selected", ["python3", "-c", "import json, sys; print(json.dumps(sys.argv[1:]))",
+                                   "before", "--select={selector}", "after"]),
             )
         },
         "cache_dir": str(cache),
@@ -121,6 +126,16 @@ def smoke(project):
         try:
             for verb in ("build", "check", "test"):
                 run(launcher, verb, cwd=checkout)
+            selectors = ("unit", "two words")
+            actual_argv = []
+            for selector in selectors:
+                stdout = run(launcher, "test-selected", selector, cwd=checkout, capture_stdout=True)
+                received = json.loads(stdout)
+                print(f"Native argv for {selector!r}: {received!r}", flush=True)
+                actual_argv.append(received)
+            expected_argv = [["before", f"--select={selector}", "after"] for selector in selectors]
+            if actual_argv != expected_argv:
+                raise RuntimeError(f"test-selected native argv: expected {expected_argv!r}, got {actual_argv!r}")
             build_output = checkout / "build.out"
             if build_output.stat().st_uid != os.getuid() or not os.access(build_output, os.W_OK):
                 raise RuntimeError(f"build output is not owned and writable by the caller: {build_output}")
