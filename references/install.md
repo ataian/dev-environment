@@ -1,33 +1,48 @@
 # Install dev-environment
 
-## Discover and confirm
+## Discover
 
-1. Establish the operator's project root before discovery or writes. Resolve it to a canonical absolute directory. Find actual nested Git roots and module directories. Inspect their guides, manifests, lockfiles, scripts, CI, Makefiles, test config and existing helpers. Derive native build, check, test, selector syntax, working directories and prerequisites from those sources.
-2. Confirm ambiguous checkout, module and service choices before writing. The runner requires source mounts, `<project>/dev/` and the cache to be disjoint. If the supplied root is also the source checkout or the proposed paths overlap, stop and ask for a suitable enclosing root or layout. Do not change checkout boundaries or infer paths from a fixed directory depth.
-3. Agree supported workflows with the operator: native `test-selected` when supported, `start` for selected services and approved dependencies, and any project-specific unit, `profile` or E2E workflow needed. Use `services: []` when none are selected. Mark unselected `profile` and E2E unsupported. Confirm Docker probes and Hermes profile grants separately before execution.
-4. Check host and project prerequisites for the selected scope using the [toolchain contract](toolchain.md). For each selected custom helper, trace all called scripts, data, images and service dependencies. Bundle adapted host resources under `dev/helpers/` and container resources at `/opt/project-dev`. Use the configured checkout and acquired tools image for any isolated runtime helper. Keep Java and similar tools in the image, document remaining host tools such as `jq` or `timeout`, and preserve applicable isolation and scoped cleanup checks. Obtain separate approval for any required socket or privileged workflow. Omit MTB-specific helpers and inputs when unused.
+1. Establish the canonical project root. Find nested Git roots, module directories, manifests,
+   lockfiles, scripts, CI, Makefiles and test config; derive the native build, check and test
+   commands, selector syntax and working directories from them.
+2. `dev/`, the cache and every checkout stay disjoint. If a proposed path overlaps, ask for another
+   enclosing root before writing.
+3. Ask which services the project needs for testing and which loopback port the operator will
+   reach through an SSH tunnel. Record the service names in `dev.json`; the published port lives in
+   `compose.yaml`.
 
-## Render, check and publish
+## Render
 
-1. Select the engine explicitly. For a Maker handoff, the authorized installer receives only the five-field JSON object from the verified team binding. Use `python3 -B <skill>/scripts/install.py --project <absolute-project-root> --engine <binding.json>`. Never read a profile. For standalone use, pass `--context <name> --builder <name>` (the same name) in place of `--engine`. The installer records the canonical socket, daemon ID and type after live readback and verifies the context-backed builder of the bound context. Keep CLI defaults and existing grants.
-2. With no checkout or native workflow, install the starter. It includes a shell-only tools image definition, helper and cache mounts, `checkouts: {}`, `commands: {}` and `services: []`. For an approved project render, use `--rendered <absolute-staging-directory>`. Supply `dev.json` and the selected project-specific `Dockerfile`, `Dockerfile.dockerignore`, `compose.yaml`, guide text and adapted `helpers/` as applicable. Preserve lockfile-based browser provisioning. Use [the toolchain contract](toolchain.md) for native cache settings and optional `test_services`. Keep package configuration absent until the project adds its own package check.
-3. For an explicit upgrade, read and approve the existing `dev.json` and other owned files before applying. Pass `--before <approved-readback.json>` with `engine` (existing five-field object or `null` if unbound) and `files` (map of changed install-relative paths to approved SHA-256 digests, including `dev.json` when changed). If replacing an approved checkout pointer, include its absolute `AGENTS.md` path and verified prior file digest in `pointers`. The installer merges only absent command mappings and stages the selected binding. Equal mappings and all other project fields survive. Conflicting commands stop publication. A changed existing binding requires explicit Maker JSON and a matching approved before-state. Standalone selection stops on a conflicting binding. Keep local adaptations by omitting them from the replacement render. `dev.sh update` refreshes the tools image only.
-4. Stage all replaced files and verify destination identity. Refuse symlinks, unexpected file types and changes to existing owned bytes without their approved digest. The installer copies `scripts/dev.sh` to `dev/dev.sh`, `scripts/{dev-runner.py,run-in-tools.sh}` to `dev/helpers/` and `references/toolchain.md` to `dev/toolchain.md`. Its shipped `dev.sh preflight` uses the final Compose project identity, approved model and bound engine. It does read-only Compose config and model validation, using a config-only image tag. Publish only after preflight passes. Read back the installed launcher bytes and binding, then verify `help`. Keep maintainer fixtures outside project installs. If authorized only to render, stop before preflight and publication and report pending verification.
-5. The generated `dev/AGENTS.md` lists all built-ins and their configuration requirements. Include selected checkout keys, paths, native working directories, prerequisites, exclusions and exact supported invocations in the approved guide text. Render the canonical absolute launcher path, verb and any concrete selector as one POSIX-shell command line usable from the nested checkout. Use Markdown backticks that preserve the exact command. Label unsupported workflows and pending probes. The generated **Add a package test later** section tells the project how to pick its own commit and links to the installed example. It includes the absolute package preflight and run commands.
+1. Write `dev/dev.json`, `dev/compose.yaml`, `dev/Dockerfile` and `dev/Dockerfile.dockerignore` per
+   the [toolchain contract](toolchain.md). Put project-specific helpers under `dev/helpers/`.
+2. Run `python3 -B <skill>/scripts/install.py --project <root> --rendered <staging>`. Without
+   `--rendered` the installer writes the starter (empty `checkouts` and `commands`, no services).
+   It copies `dev.sh` to `dev/dev.sh`, the helpers to `dev/helpers/`, `references/toolchain.md` to
+   `dev/toolchain.md`, validates the Compose file, publishes the files, writes `dev/AGENTS.md` and
+   adds the pointer block to each checkout's `AGENTS.md`. An existing `dev/` without a `dev.json`
+   stops the run and asks for inspection.
+3. Running the installer again with corrected files updates the install in place. The installed
+   `dev.json` stays the base: its `checkouts`, `cache_dir` and `services` are not overwritten, with or
+   without `--rendered`, and `commands` are merged verb by verb — for a verb that already exists the
+   installed mapping wins, a verb that only the render brings is added, and a rendered mapping that
+   differs is reported on stderr with exit 0 and left unapplied. Changing checkouts or services is an edit of `dev/dev.json` followed by a
+   re-install. A re-install also drops the three 0.3.1 keys `engine`, `package_test` and
+   `test_services` from `dev.json`.
 
-6. In each selected checkout's root `AGENTS.md`, use one installer-owned block. Compute the Markdown link from that checkout root to the actual `dev/AGENTS.md` and verify it resolves there. For `sample-project/sources/amber-engine/`:
+## Functional check
 
-   ```markdown
-   <!-- dev-environment: begin -->
-   For containerized builds, checks and tests, read [the dev guide](../../dev/AGENTS.md).
-   <!-- dev-environment: end -->
-   ```
+1. `<project>/dev/dev.sh preflight` — expected exit 0.
+2. `build`, `check` and `test` once each from the checkout — expected exit 0, build output writable
+   by the invoking user.
+3. With configured services: `dev.sh start`, request the published loopback port, `dev.sh stop`.
+4. Report every command with its exit status. A failing verb is reported, not worked around.
+5. To check a committed revision instead of the worktree: `git worktree add "$(mktemp -d)/check" <sha>`,
+   then run that checkout's own Compose and smoke command from there. The launcher stays bound to
+   the project checkout; the revision check uses the project's own procedure.
 
-   Add the block if absent. Leave identical text untouched on reinstall. If the link changes, replace only a single block whose bytes match the previous verified installer block. Stop on malformed or duplicate markers, an unrecognized edit within the block, or a competing pointer. Preserve all bytes outside the block, including unrelated instructions. Recheck the original file before replacing it and verify exactly one resolving pointer after writing.
-7. If Hermes integration was requested, complete the launcher grant and list readback below before workflow verification. Otherwise use the already authorized operator context. From the actual nested checkout, run the exact documented check command and one existing representative test per selected test workflow through the launcher. Use the selected verb where supported. For browser tests observe app readiness, browser startup, the requested tests and disposable runtime shutdown. In `dev/AGENTS.md` record command, selected test and result (including exit status). If a probe is unavailable, cannot isolate a representative test, or fails, record the concrete blocker and pending or failed status. Keep new tests and full-suite qualification outside routine installation.
+## Hermes profile grants
 
-## Hermes grants
-
-1. For requested Hermes integration, identify the authorized profiles (Planner, Coder and Reviewer for a team), their actual config paths and the installed Hermes version. Verify native approval behavior and obtain operator approval for the profiles and the two launcher entries before writes.
-2. Let `P` be the safely rendered, literal absolute path of the bound `dev.sh`. Derive exactly two entries from that path: `P` for bare invocation and `P + " *"` for invocations with arguments. Apply both to every target profile. Role, verb and selector do not determine the entries. The launcher validates arguments. Use the same rendering in the guide and terminal. Hermes 0.23.1 trims command text and entries, then compares literals and uses case-sensitive glob matching for entries containing `*`, `?` or `[`, even inside quotes. Stop if `P` is unsafe, contains a glob metacharacter, or the version or approval is unavailable. The derived suffix is the only new wildcard. Preserve native shell guards, hardline rules and operator denies. Add no generic Docker or shell grants.
-3. Publish the checked launcher before grants. Merge the two entries into each current `command_allowlist`. Preserve existing entries and unrelated settings. Stop on malformed config or a concurrent change that cannot be reconciled safely. Read back each effective list and verify the expected entries and preservation before workflow verification. In an isolated profile with normal guards enabled, check the documented rendering and a nearby ungranted rendering. Record native matched rule and approval provenance when flagged, or record ordinary pass without exposed approval provenance. If authority, readback or behavior cannot be verified, report the grant step as incomplete.
+When a Hermes profile should call the launcher without a prompt, add two entries to that profile's
+`command_allowlist`: the absolute `dev.sh` path, and the same path followed by ` *`. The first covers
+the bare call, the second every call with an argument. Nothing else about the environment depends on
+it.
