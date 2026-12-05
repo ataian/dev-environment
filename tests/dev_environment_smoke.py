@@ -61,14 +61,39 @@ def docker_stub():
     """Record process-boundary arguments and implement only the fixture's CLI."""
     argv = sys.argv[1:]
     route = None
+    context = None
     args = argv
     if args[:1] == ["--host"]:
         route = args[1]
         args = args[2:]
     elif args[:1] == ["--context"]:
-        route = f"context:{args[1]}"
+        context = args[1]
+        route = f"context:{context}"
         args = args[2:]
-    state = Path(os.environ["STUB_STATE"])
+    invoked = Path(shutil.which(sys.argv[0]) or sys.argv[0]).resolve()
+    base = invoked.parents[1]
+    default_state = base / "docker-state"
+    if route and "/" in route:
+        # One recording directory per bound socket; the launcher's Compose env is minimal.
+        default_state = base / f"docker-state-{Path(route).stem}"
+    elif context:
+        for candidate in sorted(base.glob("docker-state-*")):
+            settings_file = candidate / "settings.json"
+            if settings_file.is_file() and json.loads(settings_file.read_text()).get("STUB_CONTEXT") == context:
+                default_state = candidate
+                break
+    state = Path(os.environ.get("STUB_STATE") or default_state)
+    settings = state / "settings.json"
+    if settings.is_file():
+        # The launcher hands Compose a minimal environment; stub settings stay reachable.
+        for key, value in json.loads(settings.read_text()).items():
+            os.environ.setdefault(key, value)
+
+    def client_state():
+        config_dir = Path(os.environ.get("DOCKER_CONFIG", ""))
+        instances = config_dir / "buildx" / "instances"
+        return {"docker_config": str(config_dir),
+                "instances": sorted(item.name for item in instances.iterdir()) if instances.is_dir() else []}
 
     def record(kind, **evidence):
         line = json.dumps(dict(kind=kind, argv=argv, route=route, **evidence)) + "\n"
@@ -98,6 +123,8 @@ def docker_stub():
             count = int(count_path.read_text()) + 1 if count_path.exists() else 1
             count_path.write_text(str(count))
             daemon_id = os.environ.get("STUB_DAEMON_ID", "fixture-daemon-id")
+            if route and route.startswith("context:") and "STUB_CONTEXT_DAEMON_ID" in os.environ:
+                daemon_id = os.environ["STUB_CONTEXT_DAEMON_ID"]
             if count > int(os.environ.get("STUB_AFTER_INFO_COUNT", "1")):
                 daemon_id = os.environ.get("STUB_AFTER_INFO_DAEMON_ID", daemon_id)
             print(json.dumps({"ID": daemon_id,
@@ -105,17 +132,18 @@ def docker_stub():
         else:
             print("fixture-docker" if args[0] == "info" else "Docker version 27.0.0")
     elif args[:2] == ["buildx", "inspect"]:
-        record("buildx")
+        record("buildx", **client_state())
         name = os.environ.get("STUB_BUILDER_NAME", "default")
         driver = os.environ.get("STUB_BUILDER_DRIVER", "docker")
         endpoint = os.environ.get("STUB_BUILDER_ENDPOINT", "default")
+        status_field = os.environ.get("STUB_BUILDER_STATUS", "running")
         print(f"""Name:   {name}
 Driver: {driver}
 
 Nodes:
 Name:               default
 Endpoint:           {endpoint}
-Status:             running
+Status:             {status_field}
 BuildKit version:   v0.27.1
 Platforms:          linux/amd64
 Devices:
@@ -171,7 +199,7 @@ GC Policy rule#1:
             str(path.relative_to(context)) for path in context.rglob("*") if path.is_file()
         )
         record("build", tag=tag, context=str(context), inputs=inputs,
-               dockerfile=dockerfile.read_text())
+               dockerfile=dockerfile.read_text(), **client_state())
         if "STUB_SLOW_BUILD" in os.environ:
             (state / "building").touch()
             time.sleep(1)
@@ -191,8 +219,8 @@ GC Policy rule#1:
         record("tag", source=source, target=target)
         image_key(state, target).write_text(image_key(state, source).read_text())
     elif args[0] == "compose":
-        require(route == os.environ["STUB_ENDPOINT"], "Compose did not pin the bound endpoint")
         if args[1:] in (["version"], ["version", "--short"]):
+            require(route == os.environ["STUB_ENDPOINT"], "Compose did not pin the bound endpoint")
             record("version")
             print("2.30.0")
             return 0
@@ -202,14 +230,36 @@ GC Policy rule#1:
         while args[verb_at] in {"-p", "--project-name", "--env-file"}:
             verb_at += 2
         verb = args[verb_at]
+        context_route = f"context:{os.environ.get('STUB_CONTEXT', 'default')}"
+        require(route in {os.environ["STUB_ENDPOINT"], context_route}, "Compose did not pin the bound endpoint")
+        require(route != context_route or verb == "build", "Compose pinned the context for a non-build verb")
         if verb == "config":
             record("config", compose_argv=args, parse="before")
         compose = read_json(compose_path)
-        tools = compose["services"]["tools"]
-        for field in ("image", "user"):
-            match = re.fullmatch(r"\$\{(\w+):\?[^}]+}", tools[field])
-            tools[field] = os.environ.get(match[1], "") if match else tools[field]
-        record(verb, compose_argv=args, tools=tools, tail=args[verb_at + 1:])
+        if verb == "config":
+            # Compose resolves the model: project name, resource names, implicit default network.
+            project = option(args, "-p", "--project-name")
+            compose["name"] = project
+            services = compose["services"]
+            for kind in ("networks", "volumes"):
+                for key, resource in compose.get(kind, {}).items():
+                    resource.setdefault("name", f"{project}_{key}")
+            joined = {key for service in services.values() for key in (service.get("networks") or {})}
+            if "default" in joined:
+                compose.setdefault("networks", {}).setdefault("default", {})
+            base = compose_path.parent
+            for service in services.values():
+                build = service.get("build")
+                if isinstance(build, dict):
+                    build["context"] = str((base / build.get("context", ".")).resolve())
+                    build["dockerfile"] = str(
+                        (Path(build["context"]) / build.get("dockerfile", "Dockerfile")).resolve())
+        tools = compose["services"].get("tools")
+        if tools:
+            for field in ("image", "user"):
+                match = re.fullmatch(r"\$\{(\w+):\?[^}]+}", tools[field])
+                tools[field] = os.environ.get(match[1], "") if match else tools[field]
+        record(verb, compose_argv=args, tools=tools or {}, tail=args[verb_at + 1:])
         if verb == "config":
             print(json.dumps(compose))
         elif verb == "run":
@@ -243,8 +293,8 @@ class Fixture:
         self.other = self.project / "third party" / "quartz"
         self.cache = self.project / ".local" / "dev-cache"
         self.caller = root / "unrelated caller"
-        self.state = root / "docker-state"
         socket_name = hashlib.sha256(name.encode()).hexdigest()[:4]
+        self.state = root / f"docker-state-d-{socket_name}"
         self.socket_path = root / f"d-{socket_name}.s"
         self.retarget_socket_path = root / f"r-{socket_name}.s"
         bin_dir = root / "bin"
@@ -257,6 +307,8 @@ class Fixture:
         self.retarget_socket = socket.socket(socket.AF_UNIX)
         self.retarget_socket.bind(str(self.retarget_socket_path))
         self.retarget_socket.listen(256)
+        self.context = "fixture-team"
+        self.builder = "fixture-team"
         self.endpoint = f"unix://{self.socket_path}"
         self.retarget_endpoint = f"unix://{self.retarget_socket_path}"
         self.env = {
@@ -265,8 +317,10 @@ class Fixture:
             "STUB_ENDPOINT": self.endpoint, "STUB_DAEMON_ID": "fixture-daemon-id",
             "STUB_BUILDER_NAME": "fixture-team", "STUB_BUILDER_ENDPOINT": self.endpoint,
         }
+        write_json(self.state / "settings.json",
+                   {key: value for key, value in self.env.items() if key.startswith("STUB_")})
         # Deliberately omit host Docker, Java and Node from the launcher PATH.
-        for name in ("bash", "sh", "python3", "dirname", "realpath", "readlink",
+        for name in ("bash", "sh", "python3", "dirname", "realpath", "readlink", "git",
                      "id", "mkdir", "sha256sum", "flock", "mktemp", "rm"):
             command = shutil.which(name)
             if command and not (bin_dir / name).exists():
@@ -373,11 +427,16 @@ def status(result, expected, description):
     equal(result.returncode, expected, f"{description} ({output})")
 
 
+def bound_argv(fixture, argv):
+    return argv[:2] == ["--context", fixture.context] and argv[2:3] in (["build"], ["buildx"], ["info"])
+
+
 def operations(fixture):
     calls = fixture.calls()
     for call in calls:
         if call["kind"] != "context":
-            equal(call["route"], fixture.endpoint, f"bound route for {call['kind']}")
+            expected = f"context:{fixture.context}" if bound_argv(fixture, call["argv"]) else fixture.endpoint
+            equal(call["route"], expected, f"bound route for {call['kind']}")
     return [call["kind"] for call in calls if call["kind"] not in PROBES | {"config"}]
 
 
@@ -398,7 +457,7 @@ def verify_run(fixture, call, project, workdir, argv, image):
 
 
 def verify_build(fixture, call, *, refresh):
-    equal(call["route"], fixture.endpoint, "Docker build bound endpoint")
+    equal(call["route"], f"context:{fixture.context}", "Docker build bound endpoint")
     equal(call["dockerfile"], fixture.dockerfile.read_text(), "installed Dockerfile")
     require(set(call["inputs"]) <= {"Dockerfile", "Dockerfile.dockerignore", ".dockerignore"},
             f"non-build inputs sent to Docker: {call['inputs']!r}")
@@ -743,6 +802,175 @@ def check_validation(fixture):
     reject(fixture, ("check",), "remote Docker context endpoint", STUB_ENDPOINT="tcp://fixture.invalid:2375")
 
 
+def package_reference():
+    """The reference Compose, normalised to the model Compose emits."""
+    dockerfile = {"context": ".", "dockerfile": "deploy/prototype/frontend.Dockerfile"}
+    return {
+        "services": {
+            "frontend": {
+                "image": "ukespeiseplan-prototype:0.1.0-synthetic",
+                "build": dict(dockerfile),
+                "restart": "unless-stopped",
+                "cap_drop": ["ALL"],
+                "security_opt": ["no-new-privileges:true"],
+                "labels": {"traefik.enable": "false"},
+                "networks": {"default": None, "api": None},
+                "ports": [{"target": 8000, "published": 18765, "host_ip": "127.0.0.1",
+                           "protocol": "tcp", "mode": "ingress"}],
+                "pull_policy": "never",
+                "healthcheck": {"test": ["CMD", "true"], "interval": "1s", "timeout": "1s", "retries": 5},
+            },
+            "backend": {
+                "image": "ukespeiseplan-prototype:0.1.0-synthetic-backend",
+                "build": {"context": ".", "dockerfile": "deploy/prototype/backend.Dockerfile"},
+                "restart": "unless-stopped",
+                "cap_drop": ["ALL"],
+                "security_opt": ["no-new-privileges:true"],
+                "tmpfs": ["/tmp"],
+                "networks": {"api": None, "db": None},
+                "depends_on": {"db": {"condition": "service_healthy"}},
+                "pull_policy": "never",
+            },
+            "db": {
+                "image": "postgres:16-alpine@sha256:" + "0" * 64,
+                "networks": {"db": None},
+                "volumes": [{"type": "volume", "source": "data", "target": "/var/lib/postgresql/data"}],
+                "healthcheck": {"test": ["CMD", "true"], "interval": "1s", "timeout": "1s", "retries": 5},
+                "pull_policy": "never",
+            },
+        },
+        "networks": {"api": {"internal": True}, "db": {"internal": True}},
+        "volumes": {"data": {}},
+    }
+
+
+def check_package_models(fixture):
+    source = fixture.project / "package source"
+    (source / "deploy" / "prototype").mkdir(parents=True, exist_ok=True)
+    for name in ("frontend", "backend"):
+        (source / "deploy" / "prototype" / f"{name}.Dockerfile").write_text("FROM scratch\n")
+    (source / "smoke.sh").write_text("#!/bin/sh\nexit 0\n")
+    (source / "smoke.sh").chmod(0o755)
+    git = ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+           "-c", "commit.gpgsign=false", "-C", str(source)]
+
+    def commit():
+        subprocess.run(git + ["add", "--all"], check=True, timeout=30, capture_output=True)
+        staged = subprocess.run(git + ["diff", "--cached", "--quiet"], timeout=30, capture_output=True)
+        if staged.returncode:
+            result = subprocess.run(git + ["commit", "--quiet", "-m", "fixture"], timeout=30,
+                                    capture_output=True, text=True)
+            require(result.returncode == 0, f"fixture commit failed: {result.stderr.strip()}")
+        return subprocess.check_output(git + ["rev-parse", "HEAD"], text=True, timeout=30).strip()
+
+    subprocess.run(git + ["init", "--quiet"], check=True, timeout=30, capture_output=True)
+    write_json(source / "compose.json", package_reference())
+    revision = commit()
+    config = fixture.config
+    config["checkouts"]["package"] = {"host_path": str(source), "mount": "/package"}
+    config["package_test"] = {"checkout": "package", "revision": revision, "compose": "compose.json",
+                              "smoke_argv": ["smoke.sh"], "timeout_seconds": 30}
+
+    def case(description, model, expected, message):
+        write_json(source / "compose.json", model)
+        config["package_test"]["revision"] = commit()
+        fixture.configure()
+        result = fixture.invoke("test-package-preflight")
+        if expected == 0:
+            status(result, 0, description)
+            require(message in result.stdout, f"{description}: {result.stdout!r}")
+        else:
+            status(result, 2, description)
+            require(message in result.stdout or message in result.stderr, f"{description}: {result.stdout!r}")
+        return result
+
+    case("firefly shape", package_reference(), 0, "Package test preflight passed")
+    for description, mutate in (
+        ("external network", lambda model: model["networks"]["api"].update({"external": True})),
+        ("foreign network name", lambda model: model["networks"]["api"].update({"name": "other_api"})),
+        ("ipam subnet", lambda model: model["networks"]["api"].update(
+            {"ipam": {"config": [{"subnet": "10.9.0.0/24"}]}})),
+    ):
+        model = package_reference()
+        mutate(model)
+        case(description, model, 2, "must be a run-owned local resource")
+    model = package_reference()
+    model["networks"]["default"] = {"internal": True}
+    case("internal default", model, 2, "the default network must not be internal")
+    model = package_reference()
+    model["services"]["frontend"]["networks"] = {"api": None}
+    case("port on internal-only networks", model, 2,
+         "published port on internal-only networks cannot be reached")
+    model = package_reference()
+    del model["networks"]["api"]
+    model["services"]["frontend"].pop("ports")
+    case("undeclared attachment", model, 2, "network api is not declared by this run")
+
+    fixture.config["checkouts"].pop("package")
+    fixture.config.pop("package_test")
+    fixture.configure()
+
+
+def check_test_model_networks(fixture):
+    fixture.config["services"] = ["dependency"]
+    fixture.config["test_services"] = {"test": {"services": ["dependency"], "readiness_timeout_seconds": 5}}
+    fixture.configure()
+    compose = read_json(fixture.compose)
+    compose.setdefault("networks", {})["api"] = {}
+    compose["services"]["dependency"] = {"image": "fixture-dependency", "networks": {"api": None}}
+    write_json(fixture.compose, compose)
+    status(fixture.invoke("preflight"), 0, "widened test_model")
+    compose["services"]["dependency"]["ports"] = [{"target": 8000, "published": 18765}]
+    write_json(fixture.compose, compose)
+    result = fixture.invoke("preflight")
+    status(result, 2, "ports outside the package model")
+    require("unsupported isolated runtime fields: ['ports']" in result.stdout, result.stdout)
+    compose["services"].pop("dependency")
+    compose.pop("networks")
+    write_json(fixture.compose, compose)
+    fixture.config["services"] = []
+    fixture.config.pop("test_services")
+    fixture.configure()
+
+
+def check_engine_binding(fixture):
+    instances = Path(fixture.env["HOME"]) / ".docker" / "buildx" / "instances"
+    instances.mkdir(parents=True, exist_ok=True)
+    seeded = instances / fixture.builder
+    write_json(seeded, {"Name": fixture.builder, "Driver": "docker",
+                        "Nodes": [{"Name": fixture.builder, "Endpoint": fixture.endpoint}]})
+    original = seeded.read_bytes()
+    fixture.clear_calls()
+    status(fixture.invoke("update"), 0, "cold engine build")
+    calls = fixture.calls()
+    build, = [call for call in calls if call["kind"] == "build"]
+    equal(build["argv"][:2], ["--context", fixture.context], "cold-engine build prefix")
+    require(not any(call["argv"][:1] == ["--host"] and call["argv"][2:3] == ["build"] for call in calls),
+            "build must not use --host")
+    for call in calls:
+        if call["kind"] in {"build", "buildx"}:
+            equal(call["instances"], [], f"synthesis recurrence in {call['kind']}")
+            equal(call["docker_config"], build["docker_config"], f"private client for {call['kind']}")
+    equal(seeded.read_bytes(), original, "seeded user instance file rewritten")
+    context_calls = [index for index, call in enumerate(calls)
+                     if call["kind"] == "info" and call["argv"][:2] == ["--context", fixture.context]]
+    require(context_calls, "context-side verify missing before the build")
+    require(context_calls[0] < calls.index(build), "context-side verify must precede the build")
+    equal(calls[context_calls[0]]["route"], f"context:{fixture.context}", "context-side verify route")
+
+    for description, environment, message in (
+        ("stopped builder node", {"STUB_BUILDER_STATUS": "stopped"},
+         "expected an explicit single-node docker-driver builder"),
+        ("foreign context daemon", {"STUB_CONTEXT_DAEMON_ID": "other-daemon"},
+         "engine daemon identity or rootless type changed"),
+    ):
+        fixture.clear_calls()
+        failed = fixture.invoke("update", **environment)
+        require(failed.returncode != 0 and message in failed.stdout, f"{description}: {failed.stdout!r}")
+        equal(len(fixture.calls("buildx")), 1, f"{description}: builder inspected once")
+        equal(fixture.calls("build"), [], f"{description}: build must not run")
+
+
 def check_refresh(fixture, project, active, image):
     fixture.clear_calls()
     before = {path: path.read_bytes() for path in fixture.protected}
@@ -886,6 +1114,9 @@ def contract():
         check_dispatch(fixture, project, active, image)
         check_test_services(fixture)
         check_validation(fixture)
+        check_package_models(fixture)
+        check_test_model_networks(fixture)
+        check_engine_binding(fixture)
         check_refresh(fixture, project, active, image)
         check_image_isolation(fixture, project, active)
 
@@ -895,7 +1126,7 @@ def record_real_docker(docker=None, log_path=None):
     args = sys.argv[1:]
     with open((log_path or os.environ["SMOKE_DOCKER_LOG"]), "a", encoding="utf-8") as log:
         log.write(json.dumps({"argv": args, "image": os.environ.get("DEV_TOOLS_IMAGE")}) + "\n")
-    command = args[2:] if args[:1] == ["--host"] else args
+    command = args[2:] if args[:1] in (["--host"], ["--context"]) else args
     if command[:1] == ["build"] and os.environ.get("SMOKE_BROKEN_CONTEXT"):
         require("candidate-" in option(command, "--tag", default="") and "--no-cache" in command,
                 "failure injection must target a refresh candidate")
@@ -955,6 +1186,8 @@ def real_smoke(install, *, refresh):
                                     capture_output=True, text=True, timeout=900)
             calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
             require(all(call["argv"][:2] == ["--host", endpoint]
+                        or call["argv"][:2] == ["--context", config["engine"]["context"]]
+                        and call["argv"][2:3] in (["build"], ["buildx"], ["compose"], ["info"])
                         or call["argv"][:3] == ["context", "inspect", config["engine"]["context"]]
                         for call in calls), "launcher used a Docker target outside the bound endpoint")
             return result, calls
@@ -1076,9 +1309,7 @@ class Probe(unittest.TestCase):
 
 def package_smoke(install):
     from http.client import HTTPConnection
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import signal
-    from threading import Thread
 
     require(install.is_absolute() and install == install.resolve() and install.name == "dev",
             "--install must be the canonical absolute synthetic dev/ path")
@@ -1089,7 +1320,7 @@ def package_smoke(install):
     require(not config["checkouts"] and not config["commands"] and "package_test" not in config,
             "package mode starts from the starter install in tests/smoke.md")
     require(config.get("engine", {}).get("rootless") is True,
-            "BLOCKED: package fixture needs the disposable Maker private rootless engine")
+            "BLOCKED: package fixture needs the disposable Maker rootless engine")
     engine = config["engine"]
     require(shutil.which("git"), "BLOCKED: package fixture requires Git")
     require(shutil.which("curl", path="/usr/local/bin:/usr/bin:/bin"),
@@ -1116,32 +1347,25 @@ def package_smoke(install):
     docker = [str(Path(real_docker).resolve()), "--host", engine["endpoint"]]
     port = 18765
 
-    class Preview(BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"synthetic host preview\n")
+    def host_answers():
+        for _ in range(50):
+            try:
+                conn = HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/")
+                answer = conn.getresponse()
+                return (answer.status, answer.read()) == (200, b"")
+            except OSError:
+                time.sleep(0.1)
+        return False
 
-        def log_message(self, format, *args):
-            pass
-
-    def host_preview():
-        conn = HTTPConnection("127.0.0.1", port, timeout=5)
-        try:
-            conn.request("GET", "/")
-            result = conn.getresponse()
-            equal((result.status, result.read()), (200, b"synthetic host preview\n"), "physical host preview")
-        finally:
-            conn.close()
-
-    def host_listeners():
-        listeners = set()
-        for name in ("tcp", "tcp6"):
-            for line in Path(f"/proc/net/{name}").read_text().splitlines()[1:]:
-                _, local, _, state, *rest = line.split()
-                if state == "0A" and int(local.rsplit(":", 1)[1], 16) == port:
-                    listeners.add((local, rest[5]))
-        return listeners
+    def host_closed():
+        for _ in range(50):
+            try:
+                HTTPConnection("127.0.0.1", port, timeout=5).connect()
+            except OSError:
+                return True
+            time.sleep(0.1)
+        return False
 
     with TemporaryDirectory(prefix="dev-package-smoke-") as directory:
         caller = Path(directory).resolve()
@@ -1156,6 +1380,8 @@ def package_smoke(install):
         def calls():
             recent = [json.loads(line)["argv"] for line in log.read_text().splitlines()] if log.exists() else []
             require(all(argv[:2] == ["--host", engine["endpoint"]]
+                        or argv[:2] == ["--context", engine["context"]]
+                        and argv[2:3] in (["build"], ["buildx"], ["compose"], ["info"])
                         or argv[:3] == ["context", "inspect", engine["context"]] for argv in recent),
                     "recorded real calls used an unexpected engine")
             return recent
@@ -1174,9 +1400,11 @@ def package_smoke(install):
             project, = set(re.findall(r"dev\.sh: run (dev-(?:package|[a-f0-9]{24}-test)-[a-f0-9]{32})", text))
             return project
 
-        def resources(project, kind):
-            label = f"label=com.docker.compose.project={project}"
-            return engine_query(*kind, "--filter", label, "--quiet")
+        def resources(project, kind, service=None):
+            filters = ["--filter", f"label=com.docker.compose.project={project}"]
+            if service:
+                filters += ["--filter", f"label=com.docker.compose.service={service}"]
+            return engine_query(*kind, *filters, "--quiet")
 
         def verify_clean(project):
             for kind in (("ps", "--all"), ("network", "ls"), ("volume", "ls"), ("image", "ls")):
@@ -1191,6 +1419,8 @@ def package_smoke(install):
                         f"package {verb} did not use the archived original manifest")
                 equal(option(argv, "--builder"), engine["builder"] if verb == "build" else None,
                       f"package {verb} builder")
+                equal(argv[:2], ["--context", engine["context"]] if verb == "build"
+                      else ["--host", engine["endpoint"]], f"package {verb} engine prefix")
 
         status(invoke("preflight"), 0, "bound starter preflight")
         result = invoke("test-package-preflight")
@@ -1205,7 +1435,6 @@ def package_smoke(install):
         spec = {"checkout": "app", "revision": "0" * len(revision), "compose": "compose.yaml",
                 "smoke_argv": ["smoke.sh"], "timeout_seconds": 30, "test_env_file": "test.env"}
         config["package_test"] = spec
-        preview = None
         sentinel = "dev-package-sentinel-" + uuid4().hex
         sentinel_live = False
         try:
@@ -1222,15 +1451,6 @@ def package_smoke(install):
             require(not any(argv[2:3] == ["build"] or argv[2:3] == ["compose"]
                             and {"build", "up", "run", "down"}.intersection(argv) for argv in calls()),
                     "package preflight mutated Docker")
-            try:
-                preview = ThreadingHTTPServer(("127.0.0.1", port), Preview)
-            except OSError as error:
-                raise OSError(f"BLOCKED: cannot start synthetic preview on port {port}: {error}") from error
-            thread = Thread(target=preview.serve_forever, daemon=True)
-            thread.start()
-            host_preview()
-            listeners = host_listeners()
-            require(listeners, "synthetic physical host listener not observed")
             engine_query("volume", "create", "--label", "dev-environment.smoke=sentinel", sentinel)
             sentinel_live = True
             baseline = engine_query("volume", "inspect", sentinel)
@@ -1260,13 +1480,16 @@ def package_smoke(install):
                     observed = output.read_text()
                     require("SMOKE_CLIENT_READY" in observed and child.poll() is None, observed)
                     project = run_id(observed)
-                    container, = resources(project, ("ps",)).splitlines()
-                    bindings = json.loads(engine_query("inspect", "--format", "{{json .HostConfig.PortBindings}}",
-                                                       container))
-                    equal(bindings["8000/tcp"], [{"HostIp": "127.0.0.1", "HostPort": str(port)}],
-                          "declared private binding on the package container")
-                    equal(host_listeners(), listeners, "physical host listeners at the package port")
-                    host_preview()
+                    container, = resources(project, ("ps",), "frontend").splitlines()
+                    binding = {"8000/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(port)}]}
+                    declared = json.loads(engine_query("inspect", "--format",
+                                                       "{{json .HostConfig.PortBindings}}", container))
+                    equal(declared, binding, "declared host binding on the package container")
+                    effective = json.loads(engine_query("inspect", "--format",
+                                                        "{{json .NetworkSettings.Ports}}", container))
+                    equal({key: value for key, value in effective.items() if value}, binding,
+                          "effective host binding on the package container")
+                    require(host_answers(), "declared host port does not answer during the run")
                     child.send_signal(signal.SIGTERM)
                     equal(child.wait(timeout=90), 143, "package SIGTERM exit")
                 finally:
@@ -1275,8 +1498,7 @@ def package_smoke(install):
                         child.wait(timeout=90)
             verify_clean(project)
             equal(engine_query("volume", "inspect", sentinel), baseline, "unrelated engine sentinel")
-            host_preview()
-            equal(host_listeners(), listeners, "physical host listeners after cleanup")
+            require(host_closed(), "declared host port still bound after teardown")
 
             # Register the same checkout for one native test with a declared service.
             config["commands"]["test"] = [{"checkout": "app", "workdir": ".",
@@ -1301,15 +1523,9 @@ def package_smoke(install):
             path.write_bytes(original_config)
             compose.write_bytes(original_compose)
             smoke.write_bytes(original_smoke)
-            try:
-                if sentinel_live:
-                    status(invoke("preflight"), 0, "bound preflight before removing synthetic sentinel")
-                    engine_query("volume", "rm", sentinel)
-            finally:
-                if preview:
-                    preview.shutdown()
-                    preview.server_close()
-                    thread.join(timeout=5)
+            if sentinel_live:
+                status(invoke("preflight"), 0, "bound preflight before removing synthetic sentinel")
+                engine_query("volume", "rm", sentinel)
         equal({target: (install / target).read_bytes() for target in shipped}, bytes_before,
               "installed launcher bytes after late activation")
 

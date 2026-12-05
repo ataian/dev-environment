@@ -204,12 +204,14 @@ class Engine:
         require(valid_name(self.context) and valid_name(self.builder)
                 and valid_string(self.daemon_id) and self.daemon_id.strip() and type(self.rootless) is bool,
                 "invalid engine context, builder, daemon_id or rootless value")
+        require(self.builder == self.context, "engine.builder is not the selected context's builder")
         endpoint = resolved if resolved is not None else context_endpoint(self.context)
         require(endpoint == self.endpoint,
                 f"engine.context {self.context!r} resolved to {endpoint!r}, expected {self.endpoint!r}")
         self.socket = socket_path(self.endpoint)
         require(self.endpoint == f"unix://{self.socket}", "engine.endpoint must use its canonical socket path")
         self.command = ["docker", "--host", self.endpoint]
+        self.context_command = ["docker", "--context", self.context]
         self.inode = self.socket_identity()
         if self.rootless:
             pid, uid, _ = peer_credentials(self.socket)
@@ -223,9 +225,9 @@ class Engine:
                 "rootless engine socket must belong to the launcher account")
         return metadata.st_dev, metadata.st_ino
 
-    def verify(self, prefix=(), **kwargs):
+    def verify(self, prefix=(), *, command=None, **kwargs):
         require(self.inode == self.socket_identity(), "engine socket identity changed")
-        require(daemon_info([*prefix, *self.command], **kwargs) == (self.daemon_id, self.rootless),
+        require(daemon_info([*prefix, *(command or self.command)], **kwargs) == (self.daemon_id, self.rootless),
                 "engine daemon identity or rootless type changed")
 
     def check_owners(self, mounts):
@@ -236,7 +238,7 @@ class Engine:
                         f"rootless launcher account must own and be able to write {path}")
 
     def builder_env(self, path, env, *, credentials=True):
-        # Buildx can resolve a node through the Context store even with --host.
+        # The build runs with --context; the private client reads that context from its own store.
         original = Path.home() / ".docker"
         config = original / "config.json"
         if credentials and config.is_file():
@@ -253,41 +255,19 @@ class Engine:
             (metadata / "meta.json").write_text(json.dumps({
                 "Name": self.context, "Endpoints": {"docker": {"Host": self.endpoint}},
             }))
-        instance = original / "buildx" / "instances" / self.builder
-        destination = path / "buildx" / "instances" / self.builder
-        if instance.is_file():
-            groups = json.loads(instance.read_text())
-            nodes = groups.get("Nodes")
-            require(groups.get("Name") == self.builder and groups.get("Driver") == "docker" and not groups.get("Dynamic")
-                    and isinstance(nodes, list) and len(nodes) == 1
-                    and nodes[0].get("Endpoint") in {self.context, self.endpoint}
-                    and not any(nodes[0].get(key) for key in ("DriverOpts", "Files", "Flags")),
-                    "expected an explicit single-node docker-driver builder on the bound endpoint")
-            nodes[0]["Endpoint"] = self.endpoint
-            destination.parent.mkdir(parents=True)
-            destination.write_text(json.dumps(groups))
-        else:
-            require(self.builder == self.context, "engine.builder is not the selected context's builder")
         env = env | {"DOCKER_CONFIG": str(path)}
         self.check_builder(env)
-        if not destination.exists():
-            # Buildx build requires its active Context to match for virtual builders.
-            # Use the verified node as an explicit private instance with a literal socket.
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_text(json.dumps({
-                "Name": self.builder, "Driver": "docker",
-                "Nodes": [{"Name": self.builder, "Endpoint": self.endpoint}],
-            }))
         return env
 
     def check_builder(self, env):
-        result = output(self.command + ["buildx", "inspect", self.builder], env=env, timeout=30)
+        result = output(self.context_command + ["buildx", "inspect", self.builder], env=env, timeout=30)
         sections = re.split(r"^Nodes:[ \t]*$", result, flags=re.M)
         fields = re.compile(r"^(Name|Driver|Endpoint):[ \t]*(.*?)[ \t]*$", re.M)
         require(len(sections) == 2 and not re.search(r"^Error:", result, flags=re.M)
                 and fields.findall(sections[0]) == [("Name", self.builder), ("Driver", "docker")]
                 and len(nodes := fields.findall(sections[1])) == 2 and nodes[0][0] == "Name"
-                and nodes[1][0] == "Endpoint" and nodes[1][1] in {self.context, self.endpoint},
+                and nodes[1][0] == "Endpoint" and nodes[1][1] in {self.context, self.endpoint}
+                and re.findall(r"^Status:[ \t]*(.*?)[ \t]*$", sections[1], re.M) == ["running"],
                 "expected an explicit single-node docker-driver builder on the bound endpoint")
 
 
@@ -339,31 +319,39 @@ def validate_isolated(model, project, names, *, package, root=None):
     require(model.get("name", project) == project, "isolated Compose project name differs")
     require(set(model) <= {"name", "services", "networks", "volumes", "version"},
             "isolated Compose model contains unsupported resources or extensions")
-    require(set(model.get("networks", {})) <= {"default"}, "isolated runs require a project default network")
-    for kind, driver in (("networks", "bridge"), ("volumes", "local")):
-        for key, resource in model.get(kind, {}).items():
-            require(set(resource) <= {"name", "driver", "external"} and not resource.get("external")
-                    and resource.get("name", f"{project}_{key}") == f"{project}_{key}"
-                    and resource.get("driver", driver) == driver,
-                    f"{kind}.{key} must be a run-owned local resource")
+    networks = model.get("networks", {})
+    for key, resource in networks.items():
+        require(set(resource) <= {"name", "driver", "external", "internal", "ipam"}
+                and not resource.get("external") and resource.get("ipam", {}) == {}
+                and resource.get("name", f"{project}_{key}") == f"{project}_{key}"
+                and resource.get("driver", "bridge") == "bridge",
+                f"networks.{key} must be a run-owned local resource")
+    require(not networks.get("default", {}).get("internal"), "the default network must not be internal")
+    for key, resource in model.get("volumes", {}).items():
+        require(set(resource) <= {"name", "driver", "external"} and not resource.get("external")
+                and resource.get("name", f"{project}_{key}") == f"{project}_{key}"
+                and resource.get("driver", "local") == "local",
+                f"volumes.{key} must be a run-owned local resource")
     ordinary = {"image", "command", "entrypoint", "environment", "healthcheck", "working_dir",
                 "user", "volumes", "networks", "depends_on", "expose", "init", "read_only",
-                "stop_grace_period", "stop_signal", "pull_policy", "platform"}
+                "stop_grace_period", "stop_signal", "pull_policy", "platform",
+                "restart", "labels", "tmpfs", "cap_drop", "security_opt"}
+    declared = set(networks) | {"default"}
+    reachable = {key for key in declared if not networks.get(key, {}).get("internal")}
     for name in names:
         service = model["services"][name]
         fields = ordinary | ({"build", "ports"} if package else set())
         require(set(service) <= fields, f"{name}: unsupported isolated runtime fields: {sorted(set(service) - fields)}")
         require(set(service.get("depends_on", {})) <= set(names),
                 f"{name}: all dependencies must be explicitly declared for this run")
-        networks = service.get("networks", {})
-        require(set(networks) <= {"default"} and not any(networks.values()),
-                f"{name}: unsupported isolated network configuration")
+        joined = service.get("networks", {})
+        for key in joined:
+            require(key in declared, f"{name}: network {key} is not declared by this run")
+        require(not any(joined.values()), f"{name}: service networks must not carry attributes")
         require(all(isinstance(value, str) for value in service.get("environment", {}).values()),
                 f"{name}: isolated environment must have explicit synthetic values")
         require(service.get("pull_policy", "never") == "never",
                 f"{name}: isolated runs use locally available image inputs")
-        require(not service.get("image") or not service.get("build"),
-                f"{name}: omit image when building a run-owned image")
         if image := service.get("image"):
             require(re.fullmatch(r"[a-z0-9][a-zA-Z0-9_./:@-]*", image)
                     and not re.fullmatch(r"(sha256:)?[0-9a-f]{12,64}", image),
@@ -392,7 +380,13 @@ def validate_isolated(model, project, names, *, package, root=None):
                     and 1 <= int(port["published"]) <= 65535
                     and type(port.get("target")) is int and 1 <= port["target"] <= 65535
                     and not set(port) - {"name", "target", "published", "host_ip", "protocol", "mode", "app_protocol"},
-                    f"{name}: use a fixed TCP binding on IPv4 wildcard or loopback inside the private namespace")
+                    f"{name}: use a fixed TCP binding on IPv4 wildcard or loopback")
+            if package:
+                require(port.get("host_ip") == "127.0.0.1",
+                        f"{name}: a package port must bind loopback, not {port.get('host_ip')}")
+        if service.get("ports"):
+            require((set(joined) or {"default"}) & reachable,
+                    f"{name}: published port on internal-only networks cannot be reached")
     if not package:
         tools = model["services"]["tools"]
         allowed = {"image", "user", "entrypoint", "environment", "volumes", "networks"}
@@ -405,10 +399,11 @@ def test_model(config, names):
     services = {name: config["services"][name] for name in ("tools", *names)}
     volumes = {volume.get("source") for name in names for volume in services[name].get("volumes", [])
                if volume.get("type") == "volume"}
+    networks = {key for name in names for key in services[name].get("networks", {})} | {"default"}
     return {
         "name": config["name"],
         "services": services,
-        "networks": {key: value for key, value in config.get("networks", {}).items() if key == "default"},
+        "networks": {key: value for key, value in config.get("networks", {}).items() if key in networks},
         "volumes": {key: value for key, value in config.get("volumes", {}).items() if key in volumes},
     }
 
@@ -444,9 +439,10 @@ def build_image(engine, dockerfile, tag, refresh, lock):
         env = engine.builder_env(Path(builder), os.environ)
         (context / "Dockerfile").write_bytes(dockerfile)
         (context / "Dockerfile.dockerignore").write_text("**\n")
-        args = engine.command + ["build", "--builder", engine.builder, "--tag", tag]
+        args = engine.context_command + ["build", "--builder", engine.builder, "--tag", tag]
         if refresh:
             args += ["--pull", "--no-cache"]
+        engine.verify(command=engine.context_command, env=env)
         engine.verify()
         subprocess.run(args + [str(context)], check=True, pass_fds=(lock,), env=env)
     return inspect_image(engine, tag)
@@ -541,8 +537,8 @@ def scoped_run(run_id, verify, workload, teardown):
     return status or (2 if cleanup_status else 0)
 
 
-def compose_command(engine, project, manifest, env_file="/dev/null", *, project_dir=None):
-    argv = engine.command + ["compose", "--env-file", str(env_file), "-p", project]
+def compose_command(engine, project, manifest, env_file="/dev/null", *, project_dir=None, binding=None):
+    argv = (binding or engine.command) + ["compose", "--env-file", str(env_file), "-p", project]
     if project_dir:
         argv += ["--project-directory", str(project_dir)]
     return argv + ["-f", str(manifest)]
@@ -550,73 +546,6 @@ def compose_command(engine, project, manifest, env_file="/dev/null", *, project_
 
 def compose_env():
     return {key: value for key, value in os.environ.items() if not key.startswith("COMPOSE_")}
-
-
-def socket_peer(path, executable):
-    pid, uid, _ = peer_credentials(path)
-    process = Path(f"/proc/{pid}")
-    require(pid > 0 and uid == os.geteuid() and Path(os.readlink(process / "exe")).name == executable,
-            f"{path}: expected a live {executable} owned by the launcher account")
-    return process
-
-
-def process_ancestors(process):
-    ancestors = set()
-    while process.name not in {"0", "1"}:
-        status = (process / "status").read_text().splitlines()
-        pid, = (line.split()[1] for line in status if line.startswith("PPid:"))
-        require(pid.isdecimal() and pid not in ancestors, "could not verify process ancestry")
-        ancestors.add(pid)
-        process = Path("/proc") / pid
-    return ancestors
-
-
-def private_namespace(engine, stack):
-    require(engine.rootless, "package test requires the bound private rootless engine")
-    state = engine.socket.parent / "rootlesskit"
-    api = state / "api.sock"
-    require(api.resolve() == api and state.stat().st_uid == os.geteuid()
-            and state.stat().st_mode & 0o077 == 0,
-            f"package test requires private RootlessKit state at {state}")
-    parent = socket_peer(api, "rootlesskit")
-    flags = (parent / "cmdline").read_bytes().decode().split("\0")[1:]
-    expected = {"--state-dir": str(state), "--net": "slirp4netns",
-                "--port-driver": "none", "--disable-host-loopback": None}
-    for key, value in expected.items():
-        matches = [(index, arg) for index, arg in enumerate(flags) if arg == key or arg.startswith(key + "=")]
-        require(len(matches) == 1, f"package test requires one RootlessKit {key} flag")
-        index, arg = matches[0]
-        effective = arg.partition("=")[2] if "=" in arg else next(iter(flags[index + 1:]), None)
-        require(arg == key if value is None else value == effective, f"package test requires RootlessKit {key} readback")
-    require(not any(arg.startswith(("-p", "--publish", "--detach-netns")) for arg in flags),
-            "package test requires RootlessKit without parent port publishing or detached network")
-    info = json.loads(output(["rootlessctl", "--socket", str(api), "info", "--json"], timeout=10))
-    require(info.get("stateDir") == str(state) and info.get("networkDriver", {}).get("driver") == "slirp4netns"
-            and (info.get("portDriver") or {}).get("driver") in {None, "none"},
-            "package test could not verify the private RootlessKit API capability")
-    pid = info["childPID"]
-    require(type(pid) is int and pid > 0 and (state / "child_pid").read_text().strip() == str(pid),
-            "RootlessKit child PID readback disagrees")
-    child = Path(f"/proc/{pid}")
-    daemon = socket_peer(engine.socket, "dockerd")
-    require(daemon == child or child.name in process_ancestors(daemon),
-            "bound dockerd is outside the verified RootlessKit process tree")
-    require(parent.name in process_ancestors(child), "RootlessKit API PID is outside its parent process tree")
-    fds = []
-    prefix = ["nsenter", "--no-fork"]
-    for name in ("user", "net"):
-        fd = os.open(child / "ns" / name, os.O_RDONLY)
-        stack.callback(os.close, fd)
-        fds.append(fd)
-        ns = os.fstat(fd)
-        identity = ns.st_dev, ns.st_ino
-        physical = (Path("/proc/self/ns") / name).stat()
-        bound = (daemon / "ns" / name).stat()
-        require(identity != (physical.st_dev, physical.st_ino) and identity == (bound.st_dev, bound.st_ino),
-                f"bound dockerd is outside the verified private {name} namespace")
-        prefix.append(f"--{name}=/proc/self/fd/{fd}")
-    engine.verify(prefix, pass_fds=fds)
-    return prefix, fds
 
 
 def package_settings(spec, checkouts):
@@ -753,6 +682,21 @@ def validate_package_source(manifest, env):
                     "candidate Compose interpolation may reference only explicit synthetic TEST_ settings")
 
 
+def verify_started_images(engine, project, expected):
+    containers = output(engine.command + ["ps", "-a", "-q", "--filter",
+                                          f"label=com.docker.compose.project={project}"]).split()
+    require(containers, f"no container found for run {project}")
+    started = {}
+    for container in containers:
+        labels = json.loads(output(engine.command + ["inspect", "--format", "{{json .Config.Labels}}",
+                                                     container]))
+        require(isinstance(labels, dict), f"{container}: container labels are unreadable")
+        started[labels.get("com.docker.compose.service")] = output(
+            engine.command + ["inspect", "--format", "{{.Image}}", container]).strip()
+    for name, image in expected.items():
+        require(started.get(name) == image, f"{name}: started image differs from the image built in this run")
+
+
 def package_workflow(config, checkouts, verb):
     spec = config["package_test"]
     git, git_env = package_settings(spec, checkouts)
@@ -769,10 +713,7 @@ def package_workflow(config, checkouts, verb):
         smoke_env = script_environment(script, env_file)
         validate_package_source(manifest, smoke_env)
         try:
-            for tool in ("rootlessctl", "nsenter", "setpriv"):
-                require(shutil.which(tool), f"package test requires {tool}")
             engine = Engine(config.get("engine"))
-            namespace, fds = private_namespace(engine, stack)
         except (ValueError, OSError, KeyError, subprocess.SubprocessError) as error:
             raise Invalid(f"package test infrastructure: {error}") from error
         run_id = "dev-package-" + uuid4().hex
@@ -788,18 +729,14 @@ def package_workflow(config, checkouts, verb):
         names = list(model["services"])
         require(names, "candidate Compose must define at least one service")
         validate_isolated(model, run_id, names, package=True, root=root)
+        build_argv = compose_command(engine, run_id, manifest, env_file or "/dev/null",
+                                     binding=engine.context_command) if any(
+            service.get("build") for service in model["services"].values()) else None
         build_env = None
-        if any(service.get("build") for service in model["services"].values()):
+        if build_argv is not None:
             builder = temp / "builder"
             builder.mkdir(mode=0o700)
             build_env = engine.builder_env(builder, env, credentials=False)
-        # Prove namespace entry and privilege drop without invoking candidate code.
-        client_prefix = namespace + ["setpriv", "--bounding-set=-all", "--inh-caps=-all",
-                                     "--ambient-caps=-all", "--no-new-privs", "--"]
-        try:
-            subprocess.run(client_prefix + ["/bin/true"], pass_fds=fds, check=True, timeout=10)
-        except (OSError, subprocess.SubprocessError) as error:
-            raise Invalid(f"package test infrastructure: cannot enter private namespace and drop capabilities: {error}") from error
         if verb == "test-package-preflight":
             print("Package test preflight passed")
             return 0
@@ -812,23 +749,27 @@ def package_workflow(config, checkouts, verb):
                          "volumes": model.get("volumes", {})}
         cleanup_bytes = json.dumps(cleanup_model)
         cleanup_command = compose_command(engine, run_id, cleanup)
-        verify = lambda: engine.verify(namespace, pass_fds=fds)
+        verify = engine.verify
         verify()
 
+        images = {}
+
         def workload():
-            if build_env is not None:
-                status = run_process(compose + ["build", "--builder", engine.builder], env=build_env)
+            if build_argv is not None:
+                status = run_process(build_argv + ["build", "--builder", engine.builder], env=build_env)
                 if status:
                     return status
+                for name, service in model["services"].items():
+                    if service.get("image"):
+                        images[name] = inspect_image(engine, service["image"])
             status = run_process(compose + ["up", "-d", "--no-build", "--pull", "never",
                                             "--wait", "--wait-timeout", str(spec["timeout_seconds"])], env=env)
             if status:
                 return status
-            # Close the inherited namespace descriptors before exec of the candidate script.
-            close_fds = "import os,sys\nfor fd in sys.argv[1:3]: os.close(int(fd))\nos.execv(sys.argv[3], sys.argv[3:])"
-            return run_process(client_prefix + [sys.executable, "-I", "-B", "-c", close_fds,
-                                                *map(str, fds), str(script), *spec["smoke_argv"][1:]],
-                               env=smoke_env, cwd=root, pass_fds=fds, timeout=spec["timeout_seconds"])
+            if images:
+                verify_started_images(engine, run_id, images)
+            return run_process([str(script), *spec["smoke_argv"][1:]], env=smoke_env, cwd=root,
+                               timeout=spec["timeout_seconds"])
 
         def teardown():
             cleanup.write_text(cleanup_bytes)

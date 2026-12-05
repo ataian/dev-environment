@@ -10,7 +10,7 @@ Expect exit 0. Keep stdout, stderr and the original exit status for review.
 
 ## Disposable runtime preparation
 
-Run these recipes only after the Maker helper has created and verified the dedicated disposable engine with the [private readback](../references/development-verification.md#private-rootlesskit-readback). Use the same Skill checkout bytes for both fixtures and the launcher installer. The native and package exercises use independent synthetic project directories on that engine. Leave existing engines and workspaces outside the fixture. The helpers need Git, Docker with Buildx and Compose v2, RootlessKit with `rootlessctl`, `nsenter`, `setpriv`, a shell and `curl`.
+Run these recipes only after the Maker helper has created and verified the dedicated disposable engine. Use the same Skill checkout bytes for both fixtures and the launcher installer. The native and package exercises use independent synthetic project directories on that engine. Leave existing engines and workspaces outside the fixture. The helpers need Git, Docker with Buildx and Compose v2, RootlessKit, a shell and `curl`.
 
 From the Skill checkout, set `BINDING` to the canonical absolute path of the five-field JSON exported by the disposable Maker recipe, then run:
 
@@ -96,19 +96,48 @@ python3 -B "$SKILL/scripts/install.py" --project "$PACKAGE" --engine "$BINDING"
 cat > "$APP/compose.yaml" <<'JSON'
 {
   "services": {
-    "app": {
-      "build": ".",
-      "ports": ["127.0.0.1:18765:8000"],
-      "volumes": ["data:/data"]
+    "frontend": {
+      "image": "firefly-shape-frontend:0.1.0-synthetic",
+      "build": {"context": ".", "dockerfile": "deploy/prototype/frontend.Dockerfile"},
+      "restart": "unless-stopped",
+      "cap_drop": ["ALL"],
+      "security_opt": ["no-new-privileges:true"],
+      "labels": {"dev.fixture": "frontend"},
+      "networks": {"default": null, "api": null},
+      "ports": [{"host_ip": "127.0.0.1", "published": 18765, "target": 8000, "protocol": "tcp"}],
+      "volumes": [{"type": "volume", "source": "data", "target": "/data"}]
+    },
+    "backend": {
+      "image": "firefly-shape-backend:0.1.0-synthetic",
+      "build": {"context": ".", "dockerfile": "deploy/prototype/backend.Dockerfile"},
+      "restart": "unless-stopped",
+      "cap_drop": ["ALL"],
+      "security_opt": ["no-new-privileges:true"],
+      "tmpfs": ["/tmp"],
+      "networks": {"api": null, "db": null},
+      "depends_on": ["db"]
+    },
+    "db": {
+      "image": "postgres:16-alpine",
+      "networks": {"db": null},
+      "healthcheck": {"test": ["CMD-SHELL", "pg_isready -U postgres"],
+                      "interval": "1s", "timeout": "1s", "retries": 20},
+      "volumes": [{"type": "volume", "source": "dbdata", "target": "/var/lib/postgresql/data"}]
     }
   },
-  "volumes": {"data": {}}
+  "networks": {"api": {"internal": true}, "db": {"internal": true}},
+  "volumes": {"data": {}, "dbdata": {}}
 }
 JSON
-cat > "$APP/Dockerfile" <<'DOCKERFILE'
+mkdir -p "$APP/deploy/prototype"
+cat > "$APP/deploy/prototype/frontend.Dockerfile" <<'DOCKERFILE'
 FROM python:3.12-slim
 COPY app.py /app.py
 CMD ["python3", "/app.py"]
+DOCKERFILE
+cat > "$APP/deploy/prototype/backend.Dockerfile" <<'DOCKERFILE'
+FROM busybox:1.37
+CMD ["sleep", "infinity"]
 DOCKERFILE
 cat > "$APP/app.py" <<'PY'
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -158,14 +187,26 @@ esac
 SH
 chmod +x "$APP/smoke.sh"
 git -C "$APP" init -q
-git -C "$APP" add -- Dockerfile app.py compose.yaml smoke.sh test.env
+git -C "$APP" add -- app.py compose.yaml smoke.sh test.env deploy/prototype
 git -C "$APP" -c user.name='Smoke Fixture' -c user.email='smoke@example.invalid' commit -qm fixture
 ENDPOINT=$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["endpoint"])' "$BINDING")
 docker --host "$ENDPOINT" pull busybox:1.37
+docker --host "$ENDPOINT" pull postgres:16-alpine
+POSTGRES=$(docker --host "$ENDPOINT" image inspect --format '{{index .RepoDigests 0}}' postgres:16-alpine)
+python3 -B - "$APP/compose.yaml" "$POSTGRES" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path, image = Path(sys.argv[1]), sys.argv[2]
+model = json.loads(path.read_text())
+model["services"]["db"]["image"] = image
+path.write_text(json.dumps(model, indent=2) + "\n")
+PY
 DEV="$PACKAGE/dev"
 python3 -B tests/dev_environment_smoke.py --package --install "$DEV"
 ```
 
-Expect exit 0 for the mode. Its expected launcher results are exit 2 with zero Docker calls before activation and for the nonexistent commit, exit 0 for read-only preflight and archived smoke, exit 23 for the fixed failure and exit 143 on SIGTERM. The fixture checks one read/write through the private route, declared port, physical-host preview and sentinel, and one temporary dependency run. Missing disposable prerequisites block runtime verification. An available engine's failed workload or timeout is a failed check.
+Expect exit 0 for the mode. Its expected launcher results are exit 2 with zero Docker calls before activation and for the nonexistent commit, exit 0 for read-only preflight and archived smoke, exit 23 for the fixed failure and exit 143 on SIGTERM. The fixture checks one read/write through the declared host port and sentinel, and one temporary dependency run. Missing disposable prerequisites block runtime verification. An available engine's failed workload or timeout is a failed check.
 
 Reuse an already documented `test-e2e-selected` invocation only if an isolated Firefly source fixture is already prepared. Otherwise report the optional browser run as unexercised. The recording contract verifies selector forwarding.
