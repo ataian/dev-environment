@@ -1,18 +1,24 @@
 ---
 name: dev-environment
-description: Install and use containerized project build and test tools.
-version: 0.3.1
+description: Set up a containerized build, check and test environment for a project.
+version: 0.4.3
 platforms: [linux]
 ---
 
 # Dev environment
 
-1. First establish the operator's project root. If missing, ask for its path and wait. Use that root before inspecting checkouts or writing files.
-2. Derive and agree native workflows from checkout manifests, lockfiles, scripts, CI and test config. Follow [installation](references/install.md) for discovery, rendering, explicit upgrades, verification and optional Hermes grants. Use the [toolchain contract](references/toolchain.md) for generated files and command mappings.
-3. Report the install path, exact launcher commands, unsupported workflows, verification results and any pending authorization or prerequisite.
+1. Establish the operator's project root. If it is missing, ask for its path and wait.
+2. Discover checkouts, native build, check and test commands, selector syntax and working
+   directories from manifests, lockfiles, scripts and CI.
+3. Render the environment under `<project>/dev/` as described in
+   [installation](references/install.md). Use the [toolchain contract](references/toolchain.md) for
+   the file formats and the Compose layout.
+4. Run the functional check from [installation](references/install.md#functional-check) and report
+   each command with its exit status.
+5. Report the install path, the exact launcher commands, the published service port and any
+   workflow the project does not support.
 
 ## Operate an existing environment
 
-Read the project guide. Run every build, check, and test that needs a project toolchain through the documented launcher verb, including builds for a demo. Report a missing verb or failed invocation; do not install or use a host toolchain as a fallback.
-
-Resolve package paths relative to this skill. Installation uses this package and the selected project's tooling. Host prerequisites and Docker access are in the toolchain contract.
+Read `dev/AGENTS.md` and run builds, checks and tests through `dev.sh`; do not install or use a
+host toolchain as a fallback. Report a failing verb instead of working around it.
