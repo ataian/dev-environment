@@ -8,8 +8,7 @@
 2. `dev/`, the cache and every checkout stay disjoint. If a proposed path overlaps, ask for another
    enclosing root before writing.
 3. Ask which services the project needs for testing and which loopback port the operator will
-   reach through an SSH tunnel. Record the service names in `dev.json`; the published port lives in
-   `compose.yaml`.
+   reach. Record the service names in `dev.json`; the published port lives in `compose.yaml`.
 
 ## Render
 
