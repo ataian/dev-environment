@@ -12,6 +12,14 @@ Host prerequisites: Linux, Bash, Python 3.9+, Docker Engine and Compose v2.
 | `commands` | map verb → ordered steps; each step `checkout`, `workdir` (relative), `argv`; `{selector}` as the last part of one argument for selected verbs |
 | `cache_dir` | writable canonical directory inside the project, outside `dev/` and every checkout |
 | `services` | names of the project services `dev.sh start` and `dev.sh stop` work on; an empty list disables both |
+| `engine` | optional five-field binding written by the installer after explicit engine selection |
+
+A bound launcher uses `docker --context <context>` for Docker operations and retains
+`DOCKER_CONFIG` for context lookup. The binding requires `context`, a canonical Unix socket
+`endpoint`, `daemon_id`, boolean `rootless`, and an explicit `builder`. The builder may have
+a distinct name and must be a single-node Docker-driver builder on the bound endpoint. Buildx
+and Compose builds use the recorded builder. Invalid or unresolvable bindings stop Docker
+operations. Standalone installs without `engine` use the caller's Docker selection.
 
 A new project may start with `checkouts: {}`, `commands: {}` and `services: []`. Register actual Git roots and add native mappings when workflows become available. Add the normal checkout guide pointer from `AGENTS.md` at discovery. Use actual native commands. Express prerequisites as ordered steps. The launcher stops at the first failure and returns its exit status. Reuse the native test harness, including its app startup, readiness and cleanup.
 
@@ -94,9 +102,8 @@ networks:
 - Only `127.0.0.1:<port>` is published, so the operator reaches a running test service through an
   SSH tunnel. The publishing service also joins a non-internal network; a port on internal networks
   only is never reachable.
-- The operator's port is requested from the host loopback of the machine where the engine listens.
-  On an engine that does not forward published ports, the functional check reports the port as
-  unreachable instead of promising a tunnel.
+- Reach the published port through the engine host's loopback. Engines without published-port
+  forwarding leave the port unreachable.
 - Service-to-service traffic uses the `internal: true` network. When a test needs that service, the
   `tools` service joins both networks.
 - Tools container user: `0:0` on a rootless engine, otherwise the caller's `uid:gid`.
@@ -113,7 +120,7 @@ networks:
   starts it.
 
 The launcher does not inspect the network model at all. The layout above is configuration guidance,
-and `docker compose config` parsing is the only check the installer keeps.
+and staged preflight validates the Compose tools mounts and any explicit engine binding.
 
 ## Image lifecycle
 
